@@ -5,7 +5,7 @@ import { db } from '@/lib/db/db';
 import { verifyMobileJWT } from '@/lib/auth/mobile-jwt';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
-import { groupIntoSessions, minutesOfDay } from '@/lib/utils/classSessions';
+import { groupIntoCombinedSessions, minutesOfDay } from '@/lib/utils/classSessions';
 import { markMissedClassesAsAbsent } from '@/lib/utils/classAbsences';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -75,9 +75,15 @@ function getActivePeriods() {
 }
 
 /**
- * For a single slot the user acted on, find the session it belongs to and
- * return the primary (earliest) slot plus the session's last period.
- * Uses the shared grouping: same trainer + class + subject, back-to-back periods.
+ * For a single slot the user acted on, find the teaching session it belongs to.
+ * A session is a single/double/triple (same trainer + class + subject,
+ * back-to-back periods) and, for COMBINED classes, every class the trainer
+ * starts in the same period. One check-in or check-out covers all of them.
+ *
+ * - primary:   earliest slot of the first class (window checks use this)
+ * - members:   one session per class, each with its own primary slot
+ * - slotIds:   every slot of every class in the session
+ * - lastPeriod: end of the session (latest end across the classes)
  */
 async function resolveSession(slot: any) {
   const [candidates, periods] = await Promise.all([
@@ -86,28 +92,30 @@ async function resolveSession(slot: any) {
         term_id: slot.term_id,
         day_of_week: slot.day_of_week,
         employee_id: slot.employee_id,
-        class_id: slot.class_id,
-        subject_id: slot.subject_id,
         status: 'scheduled'
       },
-      include: { lessonperiods: true }
+      include: {
+        lessonperiods: true,
+        classes: { select: { id: true, name: true, code: true } }
+      }
     }),
     getActivePeriods()
   ]);
 
-  const session = groupIntoSessions(candidates, periods).find(g =>
-    g.siblings.some(s => s.id === slot.id)
+  const session = groupIntoCombinedSessions(candidates, periods).find(g =>
+    g.slotIds.includes(slot.id)
   );
 
   if (!session) {
-    return { primary: slot, siblings: [slot], lastPeriod: slot.lessonperiods };
+    return {
+      primary: slot,
+      members: [{ primary: slot, siblings: [slot] }],
+      slotIds: [slot.id as string],
+      lastPeriod: slot.lessonperiods
+    };
   }
 
-  return {
-    primary: session.primary,
-    siblings: session.siblings,
-    lastPeriod: session.siblings[session.siblings.length - 1].lessonperiods
-  };
+  return session;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -355,20 +363,23 @@ export async function GET(request: NextRequest) {
       }
     });
 
-    // Collapse doubles/triples (even across a break) into one entry per session
-    const sessions = groupIntoSessions(todaySchedule as any[], periods);
+    // Collapse doubles/triples (even across a break) and combined classes
+    // (same trainer, same period) into one entry per teaching session
+    const sessions = groupIntoCombinedSessions(todaySchedule as any[], periods);
 
     // Enrich schedule with attendance status and check-in eligibility
-    const enrichedSchedule = sessions.map(({ primary, siblings }) => {
-      const lastPeriod = siblings[siblings.length - 1].lessonperiods;
-      const totalDuration = siblings.reduce(
-        (sum, s) => sum + (s.lessonperiods?.duration ?? 0), 0
+    const enrichedSchedule = sessions.map(({ primary, members, slotIds, lastPeriod }) => {
+      // Length comes from the longest class in the session (they normally match)
+      const longest = members.reduce((a, b) => (b.siblings.length > a.siblings.length ? b : a));
+      const totalDuration = longest.siblings.reduce(
+        (sum: number, s: any) => sum + (s.lessonperiods?.duration ?? 0), 0
       );
+      const combinedClasses = members.map(m => m.primary.classes).filter(Boolean);
 
-      // Attendance may sit on any slot of the session (older rows), so check all
-      // Prefer a real check-in over an auto-Absent row on another period
+      // Attendance may sit on any slot of any class in the session, so check all.
+      // Prefer a real check-in over an auto-Absent row on another class/period
       const sessionRows = todayAttendance.filter(att =>
-        siblings.some(s => s.id === att.timetable_slot_id)
+        att.timetable_slot_id !== null && slotIds.includes(att.timetable_slot_id)
       );
       const attendance =
         sessionRows.find(att => att.check_in_time) ?? sessionRows[0];
@@ -393,8 +404,11 @@ export async function GET(request: NextRequest) {
               duration: totalDuration
             }
           : primary.lessonperiods,
-        sessionSpan: siblings.length,          // 1 = single, 2 = double, 3 = triple
-        sessionSlotIds: siblings.map(s => s.id),
+        sessionSpan: longest.siblings.length,  // 1 = single, 2 = double, 3 = triple
+        sessionSlotIds: slotIds,               // every slot of every class
+        isCombined: members.length > 1,
+        combinedClasses,                       // [{ id, name, code }] for each class taught
+        combinedClassNames: combinedClasses.map((c: any) => c.name).join(' + '),
         attendance,
         // An auto-Absent row is upgraded on check-in (see POST), so it only
         // blocks once the session is over
@@ -531,11 +545,16 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // ── Doubles/triples: one attendance record per session, keyed on the
-    // earliest slot. The trainer may tap any period of the session.
+    // ── Doubles/triples and combined classes: one teaching session. Each class
+    // gets its own attendance row, keyed on that class's earliest slot. The
+    // trainer may tap any period of any class in the session.
     const session = await resolveSession(slot);
     const attendanceSlotId = session.primary.id;
     const windowSlot = session.primary;   // check-in window uses the first period
+    const sessionClassNames = session.members
+      .map((m: any) => m.primary.classes?.name)
+      .filter(Boolean)
+      .join(' + ');
 
     // Validate based on session type
     if (isMobileRequest) {
@@ -621,22 +640,33 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Check existing attendance — against any slot in the session
-    const existingAttendance = await db.classattendance.findFirst({
+    // Existing attendance — against any slot of any class in the session
+    const sessionRows = await db.classattendance.findMany({
       where: {
         trainer_id: user.id,
-        class_id: slot.class_id,
         date: currentDate,
-        timetable_slot_id: { in: session.siblings.map(s => s.id) }
+        timetable_slot_id: { in: session.slotIds }
       }
     });
+    const checkedInRow = sessionRows.find(r => r.check_in_time);
+
+    /** This class's row in the session, if any (prefers a real check-in) */
+    const rowForMember = (member: { siblings: Array<{ id: string }> }) => {
+      const rows = sessionRows.filter(r => member.siblings.some(s => s.id === r.timetable_slot_id));
+      return rows.find(r => r.check_in_time) ?? rows[0];
+    };
 
     if (normalizedAction === 'check-in') {
       // Block re-check-in only if actually checked in — an auto-marked 'Absent'
       // record (no check_in_time) should not permanently lock the trainer out
-      if (existingAttendance?.check_in_time && !existingAttendance.check_out_time) {
+      if (checkedInRow) {
         return NextResponse.json(
-          { success: false, error: 'You have already checked in to this class' },
+          {
+            success: false,
+            error: checkedInRow.check_out_time
+              ? 'You have already checked out of this class'
+              : 'You have already checked in to this class'
+          },
           { status: 400 }
         );
       }
@@ -658,7 +688,7 @@ export async function POST(request: NextRequest) {
           date: currentDate,
           check_out_time: null,
           check_in_time: { not: null }, // ignore auto-Absent rows (both times null)
-          timetable_slot_id: { notIn: session.siblings.map(s => s.id) }
+          timetable_slot_id: { notIn: session.slotIds }
         },
         include: {
           classes: { select: { name: true } }
@@ -701,45 +731,42 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // If an auto-Absent record exists but the window is still open, upgrade it
-      // to a real check-in instead of creating a duplicate row
-      let attendance;
-      if (existingAttendance && existingAttendance.status === 'Absent' && !existingAttendance.check_in_time) {
-        attendance = await db.classattendance.update({
-          where: { id: existingAttendance.id },
-          data: {
-            check_in_time: currentTime,
-            status: checkInStatus.isLate ? 'Late' : 'Present',
-            location_verified: isOnlineSession ? false : (isMobileRequest ? true : false),
-            is_online_attendance: isOnlineSession,
-            check_in_latitude: isOnlineSession ? null : body.location?.latitude,
-            check_in_longitude: isOnlineSession ? null : body.location?.longitude,
-            work_attendance_id: workAttendance?.id || null
-          }
-        });
-      } else {
-        attendance = await db.classattendance.create({
-          data: {
-            trainer_id: user.id,
-            class_id: slot.class_id,
-            date: currentDate,
-            check_in_time: currentTime,
-            timetable_slot_id: attendanceSlotId,   // session's first slot
-            status: checkInStatus.isLate ? 'Late' : 'Present',
-            location_verified: isOnlineSession ? false : (isMobileRequest ? true : false),
-            is_online_attendance: isOnlineSession,
-            check_in_latitude: isOnlineSession ? null : body.location?.latitude,
-            check_in_longitude: isOnlineSession ? null : body.location?.longitude,
-            work_attendance_id: workAttendance?.id || null
-          }
-        });
-      }
+      // One row per class in the session. If an auto-Absent row exists but the
+      // window is still open, upgrade it instead of creating a duplicate row
+      const checkInData = {
+        check_in_time: currentTime,
+        status: checkInStatus.isLate ? 'Late' : 'Present',
+        location_verified: isOnlineSession ? false : (isMobileRequest ? true : false),
+        is_online_attendance: isOnlineSession,
+        check_in_latitude: isOnlineSession ? null : body.location?.latitude,
+        check_in_longitude: isOnlineSession ? null : body.location?.longitude,
+        work_attendance_id: workAttendance?.id || null
+      };
+
+      const written = await db.$transaction(
+        session.members.map((member: any) => {
+          const row = rowForMember(member);
+          return row
+            ? db.classattendance.update({ where: { id: row.id }, data: checkInData })
+            : db.classattendance.create({
+                data: {
+                  trainer_id: user.id,
+                  class_id: member.primary.class_id,
+                  date: currentDate,
+                  timetable_slot_id: member.primary.id,   // that class's first slot
+                  ...checkInData
+                }
+              });
+        })
+      );
+      const attendance = written[0];
 
       const subjectName = slot.subjects?.name || slot.classes?.name;
       const sessionType = isOnlineSession ? ' (Online)' : '';
+      const combinedNote = session.members.length > 1 ? ` (${sessionClassNames})` : '';
       const responseMessage = checkInStatus.isLate
-        ? `Checked in late to ${subjectName}${sessionType}`
-        : `Checked in to ${subjectName}${sessionType}`;
+        ? `Checked in late to ${subjectName}${sessionType}${combinedNote}`
+        : `Checked in to ${subjectName}${sessionType}${combinedNote}`;
 
       if (isMobileRequest) {
         return NextResponse.json({
@@ -749,8 +776,9 @@ export async function POST(request: NextRequest) {
             timestamp: currentTime,
             type: body.type,
             timetable_slot_id: attendanceSlotId,
-            session_span: session.siblings.length,
-            class_name: slot.classes?.name,
+            session_span: session.members[0].siblings.length,
+            is_combined: session.members.length > 1,
+            class_name: session.members.length > 1 ? sessionClassNames : slot.classes?.name,
             subject_name: slot.subjects?.name,
             room_name: slot.rooms?.name,
             location_verified: !isOnlineSession && isMobileRequest,
@@ -772,20 +800,24 @@ export async function POST(request: NextRequest) {
             check_in_time: currentTime.toISOString(),
             is_late: checkInStatus.isLate,
             is_online_session: isOnlineSession,
-            session_span: session.siblings.length
+            session_span: session.members[0].siblings.length,
+            is_combined: session.members.length > 1,
+            class_names: sessionClassNames
           }
         });
       }
 
     } else if (normalizedAction === 'check-out') {
-      if (!existingAttendance?.check_in_time) {
+      if (!checkedInRow) {
         return NextResponse.json(
           { success: false, error: 'You must check in before checking out' },
           { status: 400 }
         );
       }
 
-      if (existingAttendance.check_out_time) {
+      // Every class of the session still open (combined classes close together)
+      const openRows = sessionRows.filter(r => r.check_in_time && !r.check_out_time);
+      if (openRows.length === 0) {
         return NextResponse.json(
           { success: false, error: 'You have already checked out of this class' },
           { status: 400 }
@@ -793,13 +825,13 @@ export async function POST(request: NextRequest) {
       }
 
       // Calculate duration (real instants — no shift needed for differences)
-      const timeDiff = currentTime.getTime() - existingAttendance.check_in_time.getTime();
+      const timeDiff = currentTime.getTime() - checkedInRow.check_in_time!.getTime();
       const minutesDiff = Math.floor(timeDiff / (1000 * 60));
       const hoursDiff = Math.floor(minutesDiff / 60);
       const remainingMinutes = minutesDiff % 60;
 
-      await db.classattendance.update({
-        where: { id: existingAttendance.id },
+      await db.classattendance.updateMany({
+        where: { id: { in: openRows.map(r => r.id) } },
         data: {
           check_out_time: currentTime,
           auto_checkout: false,
@@ -905,9 +937,11 @@ export async function PATCH(request: NextRequest) {
       );
     }
 
-    // If there's a timetable_slot_id, fetch the subject name and online status
+    // If there's a timetable_slot_id, fetch the subject name and online status,
+    // and the other classes of a combined session (they close together)
     let subjectName = null;
     let isOnlineSession = false;
+    let sessionSlotIds: string[] = [];
     if (attendance.timetable_slot_id) {
       const slot = await db.timetableslots.findUnique({
         where: { id: attendance.timetable_slot_id },
@@ -916,18 +950,31 @@ export async function PATCH(request: NextRequest) {
             select: {
               name: true
             }
-          }
+          },
+          lessonperiods: true
         }
       });
       subjectName = slot?.subjects?.name;
       isOnlineSession = slot?.is_online_session || false;
+      if (slot) sessionSlotIds = (await resolveSession(slot)).slotIds;
     }
 
     const clock = getEATClock();
     const currentTime = clock.utcNow;
 
-    await db.classattendance.update({
-      where: { id: attendance_id },
+    await db.classattendance.updateMany({
+      where: {
+        OR: [
+          { id: attendance_id },
+          {
+            trainer_id: user.id,
+            date: attendance.date,
+            timetable_slot_id: { in: sessionSlotIds },
+            check_in_time: { not: null },
+            check_out_time: null
+          }
+        ]
+      },
       data: {
         check_out_time: currentTime,
         auto_checkout: false

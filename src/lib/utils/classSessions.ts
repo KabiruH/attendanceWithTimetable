@@ -1,12 +1,5 @@
 // lib/utils/classSessions.ts
-//
-// One definition of a "class session", shared by the check-in route and the
-// admin dashboard so they always agree on what a double or triple lesson is.
-//
-// A double/triple is stored as separate timetable slots in consecutive periods
-// with the same trainer, class and subject. session_group_id marks COMBINED
-// classes sharing one period, not doubles, so it must not be used for this.
-//
+
 // "Consecutive" means NEXT IN THE PERIOD LIST, whatever the gap between them:
 // a double that runs across tea or lunch (e.g. 08:00–10:00 then 10:30–12:30)
 // is still ONE session — one check-in, one absence, checkout at its end.
@@ -36,16 +29,7 @@ export interface SessionSlot {
 const startOf = (s: SessionSlot) =>
   s.lessonperiods ? minutesOfDay(s.lessonperiods.start_time) : 0;
 
-/**
- * Collapse doubles/triples into one session. Slots are bucketed by
- * trainer + class + subject, sorted by start time, and each run of
- * consecutive periods becomes one session. `primary` is the earliest slot;
- * `siblings` are all slots of the session in time order.
- *
- * Pass slots from a single day (and term), and the active lesson periods so
- * that sessions can span breaks. Without `periods`, only periods at most
- * CONTIGUOUS_GAP_MINUTES apart are joined.
- */
+
 export function groupIntoSessions<T extends SessionSlot>(
   slots: T[],
   periods?: PeriodLike[] | null
@@ -93,6 +77,63 @@ export function groupIntoSessions<T extends SessionSlot>(
 
   // Chronological order across all sessions
   return sessions.sort((a, b) => startOf(a.primary) - startOf(b.primary));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Combined classes
+//
+// A combined lesson is one trainer teaching several classes together. It is
+// stored as one slot PER CLASS in the same period (they share session_group_id).
+// A trainer can only be in one room at a time, so every session of the same
+// trainer starting in the same period is ONE teaching session: one check-in
+// marks every class, one check-out closes every class.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface CombinedSession<T extends SessionSlot> {
+  /** First slot of the first class — where the schedule card is anchored */
+  primary: T;
+  /** One session (single/double/triple) per class taught together */
+  members: Array<{ primary: T; siblings: T[] }>;
+  /** Every slot of every class in the combined session */
+  slotIds: string[];
+  /** Last period across all classes (they normally end together) */
+  lastPeriod: NonNullable<T['lessonperiods']> | null;
+}
+
+/**
+ * Group the day's slots into teaching sessions: doubles/triples first (per
+ * class, via groupIntoSessions), then classes the same trainer starts in the
+ * same period are merged. A class that is not combined is a group of one.
+ */
+export function groupIntoCombinedSessions<T extends SessionSlot>(
+  slots: T[],
+  periods?: PeriodLike[] | null
+): CombinedSession<T>[] {
+  const groups = new Map<string, Array<{ primary: T; siblings: T[] }>>();
+
+  groupIntoSessions(slots, periods).forEach(session => {
+    const p = session.primary;
+    const key = p.lessonperiods
+      ? `${p.employee_id}-${minutesOfDay(p.lessonperiods.start_time)}`
+      : `${p.employee_id}-slot-${p.id}`; // no period: never merge
+    groups.set(key, [...(groups.get(key) ?? []), session]);
+  });
+
+  const endOf = (s: T) => (s.lessonperiods ? minutesOfDay(s.lessonperiods.end_time) : -1);
+
+  return Array.from(groups.values())
+    .map(members => {
+      const sorted = [...members].sort((a, b) => a.primary.class_id - b.primary.class_id);
+      const lastSlots = sorted.map(m => m.siblings[m.siblings.length - 1]);
+      const latest = lastSlots.reduce((a, b) => (endOf(b) > endOf(a) ? b : a));
+      return {
+        primary: sorted[0].primary,
+        members: sorted,
+        slotIds: sorted.flatMap(m => m.siblings.map(s => s.id)),
+        lastPeriod: (latest.lessonperiods ?? null) as NonNullable<T['lessonperiods']> | null,
+      };
+    })
+    .sort((a, b) => startOf(a.primary) - startOf(b.primary));
 }
 
 export interface SessionInfo {
