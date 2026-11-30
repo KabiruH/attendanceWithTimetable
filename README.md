@@ -1,47 +1,80 @@
-# Employee Attendance Management System
+# Attendance and Timetable Management System (TAMS)
 
-A modern web application built with Next.js 14, TypeScript, Prisma, and SQL Server for managing employee attendance with geo-fencing capabilities.
+A comprehensive web-based platform built with Next.js, TypeScript, Prisma, and SQL Server, designed to streamline employee attendance management and academic timetable scheduling for technical and vocational institutions.
+
+TAMS combines automated timetable generation, GPS-based attendance tracking, biometric verification, and administrative reporting into a centralized platform. It helps institutions reduce administrative workload, improve attendance accountability, and simplify semester timetable planning.
 
 ## Features
 
-### Authentication
-- Secure login and registration system
-- Role-based access control (Admin and Employee)
-- Password change functionality
-- Geo-fencing for location-based access
-- Biometric registration on android, ios, and windows
+### 1. Automated Timetable Management
 
-### Employee Features
-- Check-in and check-out functionality
-- Check-in and check-out functionality via biometrics
-- View personal attendance history
-- Monthly attendance overview
-- Weekly hours visualization
-- Personal profile management
+Designed to simplify the complex process of creating and managing academic timetables in technical and vocational institutions.
 
-### Admin Features
-- View all employee attendance records
-- Real-time attendance monitoring
-- Employee attendance reports
-- Export attendance data to CSV
-- Admin dashboard with statistics
+- Automated semester timetable generation.
+- Scheduling based on trainers, classes, subjects, and available classrooms.
+- Scheduling conflict detection and prevention.
+- Room and trainer eligibility validation.
+- Multiple timetable draft generation for review and comparison.
+- Timetable previews before finalization.
+- Reduced manual effort in preparing semester schedules.
+- Improved resource allocation and classroom utilization.
 
-### Dashboard Analytics
-- Present/Late/Absent statistics
-- Monthly attendance charts
-- Weekly hours tracking
-- Attendance rate calculations
+### 2. Attendance Management
+
+- GPS-based geofencing for location-based attendance verification.
+- Employee check-in and check-out functionality.
+- Biometric attendance verification.
+- Support for biometric registration on Android, iOS, and Windows.
+- Automatic attendance status tracking.
+- Attendance history and monthly summaries.
+
+### 3. Authentication and Access Control
+
+- Secure login and registration system.
+- Role-based access control (Admin and Employee).
+- Password change functionality.
+- JWT-based authentication.
+- Protected application routes and API endpoints.
+
+### 4. Employee Features
+
+- Check-in and check-out functionality.
+- Biometric check-in and check-out.
+- View personal attendance history.
+- Monthly attendance overview.
+- Weekly working hours visualization.
+- Personal profile management.
+
+### 5. Administrative Features
+
+- View and manage employee attendance records.
+- Real-time attendance monitoring.
+- Generate employee attendance reports.
+- Export attendance data to CSV.
+- Administrative dashboard with attendance statistics.
+- Manage institutional attendance operations.
+
+### 6. Dashboard Analytics
+
+- Present, Late, and Absent statistics.
+- Monthly attendance charts.
+- Weekly working hours tracking.
+- Attendance rate calculations.
+- Centralized attendance reporting and insights.
 
 ## Technology Stack
 
-- **Frontend**: Next.js 15, TypeScript, Tailwind CSS
-- **UI Components**: shadcn/ui
-- **Backend**: Next.js API Routes
-- **Database**: SQL Server
-- **ORM**: Prisma
-- **Authentication**: JWT (jose)
-- **Charts**: Recharts
-- **Styling**: Tailwind CSS
+- **Frontend:** Next.js 15, TypeScript, React
+- **UI Components:** shadcn/ui
+- **Backend:** Next.js API Routes
+- **Database:** SQL Server
+- **ORM:** Prisma
+- **Authentication:** JWT (jose)
+- **Charts:** Recharts
+- **Styling:** Tailwind CSS
+- **Mobile Attendance:** React Native / Expo
+- **Location Verification:** GPS Geofencing
+- **Biometric Verification:** Device biometric authentication
 
 ## Prerequisites
 
@@ -52,126 +85,80 @@ A modern web application built with Next.js 14, TypeScript, Prisma, and SQL Serv
 ## Installation
 
 1. Clone the repository:
+
 ```bash
-git clone KabiruH/attendance_project
+git clone https://github.com/KabiruH/attendance_project.git
 cd employee-attendance-system
 ```
 
 2. Install dependencies:
+
 ```bash
 npm install
 ```
 
 3. Set up environment variables:
+
+Create a `.env` file in the project root:
+
 ```env
 DATABASE_URL="sqlserver://server:port;database=ATTENDANCEDB;user=username;password=password;trustServerCertificate=true"
 JWT_SECRET="your-jwt-secret"
 ```
 
 4. Run Prisma migrations:
+
 ```bash
 npx prisma migrate dev
 ```
 
 5. Start the development server:
+
 ```bash
 npm run dev
 ```
 
-## Project Structure
-
-```
-src/
-├── app/
-│   ├── (auth)/
-│   │   ├── login/
-│   │   └── register/
-│   ├── (dashboard)/
-│   │   ├── dashboard/
-│   │   ├── attendance/
-│   │   ├── reports/
-│   │   └── profile/
-│   └── api/
-│       ├── auth/
-│       └── attendance/
-├── components/
-│   ├── ui/
-│   ├── dashboard/
-│   └── reports/
-├── lib/
-│   ├── db/
-│   ├── auth.ts
-│   └── geofence.ts
-└── types/
-```
-
-## Database Schema
-
-```prisma
-model Employees {
-  id         Int          @id @default(autoincrement())
-  name       String?      @db.VarChar(100)
-  email      String       @unique @db.VarChar(100)
-  role       String?      @default("Employee") @db.VarChar(10)
-  password   String       @db.VarChar(255)
-  created_at DateTime?    @default(now())
-  Attendance Attendance[]
-}
-
-model Attendance {
-  id             Int       @id @default(autoincrement())
-  employee_id    Int
-  date           DateTime  @db.Date
-  check_in_time  DateTime?
-  check_out_time DateTime?
-  status         String    @default("Absent") @db.VarChar(10)
-  Employees      Employees @relation(fields: [employee_id], references: [id])
-}
-```
-
-## API Endpoints
-
-### Authentication
-- `POST /api/auth/login` - User login
-- `POST /api/auth/register` - User registration
-- `POST /api/auth/logout` - User logout
-- `GET /api/auth/check` - Check authentication status
-- `POST /api/auth/change-password` - Change user password
-
-### Attendance
-- `GET /api/attendance` - Get attendance records
-- `POST /api/attendance` - Create attendance record
-- `GET /api/attendance/status` - Get attendance status
+The application will be available at `http://localhost:3000`.
 
 ## Security Features
 
-- Password hashing with bcrypt
-- JWT-based authentication
-- Geo-fencing for location-based access
-- Role-based access control
-- Protected API routes
-- Input validation and sanitization
+- Password hashing with bcrypt.
+- JWT-based authentication.
+- GPS geofencing for location-based attendance verification.
+- Role-based access control.
+- Protected API routes.
+- Input validation and sanitization.
+
+## Use Cases
+
+TAMS is designed to support technical and vocational institutions that need to coordinate academic scheduling and institutional attendance.
+
+Key use cases include:
+
+- Preparing semester timetables without manual scheduling conflicts.
+- Coordinating trainers, classes, subjects, and classrooms.
+- Monitoring staff attendance through GPS and biometric verification.
+- Improving institutional accountability through centralized attendance records.
+- Generating attendance reports for administrative decision-making.
 
 ## Contributing
 
-1. Fork the repository
-2. Create a new branch
-3. Make your changes
-4. Submit a pull request
+1. Fork the repository.
+2. Create a new branch.
+3. Make your changes.
+4. Submit a pull request.
 
 ## License
 
-Optimum Limited
+Copyright © Optimum Limited.
 
 ## Support
 
-For support, please contact the email in this profile.
+For support, please contact the email address provided in the repository profile.
 
 ## Acknowledgments
 
-- [shadcn/ui](https://ui.shadcn.com/) for UI components
-- [Recharts](https://recharts.org/) for charts
-- [Prisma](https://www.prisma.io/) for database ORM
-- [Next.js](https://nextjs.org/) for the framework
-
-Would you like me to expand on any particular section or add more details?
+- [shadcn/ui](https://ui.shadcn.com/) – UI components.
+- [Recharts](https://recharts.org/) – Data visualization.
+- [Prisma](https://www.prisma.io/) – Database ORM.
+- [Next.js](https://nextjs.org/) – Application framework.

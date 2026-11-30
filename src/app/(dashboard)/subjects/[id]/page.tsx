@@ -77,12 +77,14 @@ export default function ManageClassSubjectsPage() {
     fetchTerms();
   }, []);
 
-  useEffect(() => {
-    if (classId && !isNaN(classId)) {
-      fetchClassData();
+useEffect(() => {
+  if (classId && !isNaN(classId)) {
+    fetchClassData();
+    if (selectedTerm) {
       fetchAvailableSubjects();
     }
-  }, [classId]);
+  }
+}, [classId, selectedTerm]);
 
   // ✅ Fetch assigned subjects when term changes
   useEffect(() => {
@@ -129,19 +131,22 @@ export default function ManageClassSubjectsPage() {
     }
   };
 
-  const fetchAvailableSubjects = async () => {
-    try {
-      const response = await fetch(`/api/admin/classes/${classId}/available-subjects`);
-      if (!response.ok) throw new Error("Failed to fetch subjects");
-      const data = await response.json();
-      setAvailableSubjects(data);
-    } catch (error) {
-      console.error("Error fetching available subjects:", error);
-      toast.error("Failed to load available subjects");
-    } finally {
-      setLoading(false);
-    }
-  };
+const fetchAvailableSubjects = async () => {
+  try {
+    const url = selectedTerm
+      ? `/api/admin/classes/${classId}/available-subjects?term_id=${selectedTerm}`
+      : `/api/admin/classes/${classId}/available-subjects`;
+    const response = await fetch(url);
+    if (!response.ok) throw new Error("Failed to fetch subjects");
+    const data = await response.json();
+    setAvailableSubjects(data);
+  } catch (error) {
+    console.error("Error fetching available subjects:", error);
+    toast.error("Failed to load available subjects");
+  } finally {
+    setLoading(false);
+  }
+};
 
   // ✅ UPDATED: Filter assigned subjects by selected term
   const fetchAssignedSubjects = async () => {

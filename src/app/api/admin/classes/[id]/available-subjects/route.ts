@@ -68,12 +68,15 @@ export async function GET(
       return NextResponse.json({ error: 'Invalid class ID' }, { status: 400 });
     }
 
+    const { searchParams } = new URL(request.url);
+    const termId = parseInt(searchParams.get('term_id') ?? '');
+
     const availableSubjects = await db.subjects.findMany({
       where: {
         is_active: true,
-        classsubjects: {
-          none: { class_id: classId }
-        }
+        ...(termId && !isNaN(termId)
+          ? { classsubjects: { none: { class_id: classId, term_id: termId } } }
+          : { classsubjects: { none: { class_id: classId } } }),
       },
       orderBy: { name: 'asc' }
     });
