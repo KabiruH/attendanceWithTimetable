@@ -114,6 +114,7 @@ model classes {
   created_at              DateTime                  @default(now())
   updated_at              DateTime                  @default(now())
   created_by              String                    @db.VarChar(100)
+  erp_synced_at           DateTime?
   classattendance         classattendance[]
   classsubjects           classsubjects[]
   termclasses             termclasses[]

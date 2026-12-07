@@ -29,6 +29,7 @@ import ClassesForm from '@/components/classes/ClassesForm';
 import ClassSelection from '@/components/classes/ClassSelection';
 import MyClasses from '@/components/classes/MyClasses';
 import * as XLSX from 'xlsx';
+import { SyncClassesFromErp } from '@/components/classes/SyncClassesFromErp';
 
 interface Class {
     id: number;
@@ -496,12 +497,15 @@ export default function ClassesPage() {
                                     </div>
                                 </div>
 
+   
+
                                 {/* Admin Controls */}
                                 <div className="flex justify-end gap-2">
                                     <Button variant="outline" onClick={downloadTemplate}>
                                         <Download className="mr-2 h-4 w-4" />
                                         Download Template
                                     </Button>
+                                                    <SyncClassesFromErp onSynced={fetchClasses} />             
                                     <Button
                                         variant="outline"
                                         onClick={() => fileInputRef.current?.click()}
