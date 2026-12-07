@@ -26,6 +26,7 @@ import {
   CalendarDays,
   BookOpen,
   Laptop,
+  UsersRound,
 } from "lucide-react";
 import { usePathname, useRouter } from 'next/navigation';
 import Link from 'next/link';
@@ -62,6 +63,7 @@ export function DashboardSidebar() {
   const [isAdminOpen, setIsAdminOpen] = useState(false);
   const [isTimetableSetupOpen, setIsTimetableSetupOpen] = useState(false);
   const { setOpen, isMobile } = useSidebar();
+    const [isStudentsOpen, setIsStudentsOpen] = useState(false);
 
   useEffect(() => {
     const checkAuth = async () => {
@@ -103,6 +105,9 @@ export function DashboardSidebar() {
     const timetablePaths = ['/timetable', '/rooms', '/term', '/subjects', '/lesson-periods', '/classes', '/timetable/subject-rooms', '/timetable/subject-scheduling'];
     if (timetablePaths.some(path => pathname.startsWith(path))) {
       setIsTimetableSetupOpen(true);
+    }
+    if (pathname.startsWith('/students')) {
+      setIsStudentsOpen(true);
     }
   }, [pathname]);
 
@@ -159,9 +164,9 @@ export function DashboardSidebar() {
       type: 'link'
     },
     {
-      label: 'Classes',
-      icon: <GraduationCap size={20} />,
-      href: '/classes',
+      label: 'Students',
+      icon: <UsersRound size={20} />,
+      href: '/students',
       type: 'link'
     },
     {
@@ -268,6 +273,12 @@ export function DashboardSidebar() {
     },
   ];
 
+    // Student Management (all roles)
+  const studentItems: SubMenuItem[] = [
+    { label: 'Students', icon: <UsersRound size={18} />, href: '/students' },
+    { label: 'Student Attendance', icon: <ClipboardCheck size={18} />, href: '/students/attendance' },
+  ];
+
   if (!currentUser) {
     return null;
   }
@@ -324,6 +335,47 @@ export function DashboardSidebar() {
                   </Link>
                 </li>
               )}
+
+                            {/* Student Management Dropdown (all roles) */}
+              <li>
+                <button
+                  onClick={() => setIsStudentsOpen(!isStudentsOpen)}
+                  className={`w-full flex items-center justify-between space-x-3 p-3 rounded-lg
+                    transition-all duration-200 text-left
+                    ${pathname.startsWith('/students')
+                      ? 'bg-blue-600 text-white font-semibold shadow-lg'
+                      : 'text-black hover:bg-blue-500 hover:text-white'
+                    }`}
+                >
+                  <div className="flex items-center space-x-3">
+                    <UsersRound size={20} />
+                    <span className="font-medium">Student Management</span>
+                  </div>
+                  {isStudentsOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                </button>
+
+                {isStudentsOpen && (
+                  <ul className="mt-1 ml-4 space-y-1 border-l-2 border-slate-700 pl-3">
+                    {studentItems.map((subItem) => (
+                      <li key={subItem.href}>
+                        <Link
+                          href={subItem.href}
+                          onClick={handleNavClick}
+                          className={`flex items-center space-x-2 p-2 rounded-lg text-sm
+                            transition-all duration-200
+                            ${pathname === subItem.href
+                              ? 'bg-blue-500 text-white font-medium'
+                              : 'text-black hover:bg-blue-400 hover:text-white'
+                            }`}
+                        >
+                          <span>{subItem.icon}</span>
+                          <span>{subItem.label}</span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
 
               {/* Timetable Setup Dropdown (Admin OR Timetable Admin) */}
               {(isAdmin || hasTimetableAdmin) && (

@@ -88,6 +88,7 @@ model classattendance {
   classes             classes          @relation(fields: [class_id], references: [id], onDelete: Cascade, map: "ClassAttendance_class_id_fkey")
   users               users            @relation(fields: [trainer_id], references: [id], onDelete: Cascade, map: "ClassAttendance_trainer_id_fkey")
   timetableslots      timetableslots?  @relation(fields: [timetable_slot_id], references: [id], onDelete: SetNull, map: "ClassAttendance_timetable_slot_id_fkey") // ✅ NEW: Relation to timetable
+  studentattendance   studentclassattendance[]
   check_in_method     String?          @db.VarChar(20) // 'fingerprint' | 'card' for kiosk; null for mobile
 
   @@unique([trainer_id, class_id, date, timetable_slot_id], map: "ClassAttendance_unique_attendance") // ✅ UPDATED: More specific uniqueness
@@ -385,7 +386,7 @@ model trainerclassassignments {
   users       users    @relation(fields: [trainer_id], references: [id], onDelete: Cascade, map: "TrainerClassAssignments_trainer_id_fkey")
   terms        terms    @relation(fields: [term_id], references: [id])
 
-  @@unique([trainer_id, class_id], map: "TrainerClassAssignments_trainer_id_class_id_key")
+  @@unique([trainer_id, class_id, term_id], map: "TrainerClassAssignments_trainer_class_term_key")
   @@index([class_id], map: "TrainerClassAssignments_class_id_idx")
   @@index([is_active], map: "TrainerClassAssignments_is_active_idx")
   @@index([trainer_id], map: "TrainerClassAssignments_trainer_id_idx")
@@ -635,4 +636,84 @@ model leaverecords {
 
   @@index([user_id, status])
   @@index([start_date, end_date])
+}
+
+enum StudentStatus {
+  ACTIVE
+  ON_HOLD
+  ATTACHMENT
+  DEFERRED
+  COMPLETED
+  DROPPED
+  UNKNOWN
+}
+
+enum ErpSyncStatus {
+  RUNNING
+  SUCCESS
+  FAILED
+}
+
+/// Students pulled from the institution's ERP (dbo.Register).
+/// The ERP is the source of truth for these fields; TAMS never edits them.
+model Student {
+  id             Int           @id @default(autoincrement())
+  admnNo         String        @unique @db.VarChar(100) // dbo.Register.AdmnNo (trimmed)
+  fullName       String        @db.VarChar(200)         // dbo.Register.names, as-is
+  firstName      String?       @db.VarChar(100)         // first word of names
+  lastName       String?       @db.VarChar(100)         // last word of names
+  erpClassCode   String?       @db.VarChar(100)         // dbo.Register.class (= dbo.Class.ID)
+  erpStatus      String?       @db.VarChar(200)         // raw dbo.Register.StudStatus
+  status         StudentStatus @default(UNKNOWN)        // normalised from erpStatus
+  missingFromErp Boolean       @default(false)          // was in ERP before, absent on last sync
+  lastSyncedAt   DateTime 
+  nfcCardId       String?                  @unique @db.VarChar(32) 
+  classAttendance     studentclassattendance[]
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([erpClassCode])
+  @@index([status])
+  @@index([fullName])
+}
+
+/// One row per sync attempt, for the dashboard and for debugging.
+model ErpSyncRun {
+  id          Int           @id @default(autoincrement())
+  entity      String        @db.VarChar(50) // "STUDENTS" for now; later CLASSES, TERMS, REGISTRATIONS
+  status      ErpSyncStatus @default(RUNNING)
+  triggeredBy String?       @db.VarChar(100)
+  fetched     Int           @default(0)
+  created     Int           @default(0)
+  updated     Int           @default(0)
+  unchanged   Int           @default(0)
+  missing     Int           @default(0)
+  error       String?       @db.Text
+  startedAt   DateTime      @default(now())
+  finishedAt  DateTime?
+
+  @@index([entity, startedAt])
+}
+
+/// One row per student check-in to a class session the trainer has opened.
+model studentclassattendance {
+  id                  Int             @id @default(autoincrement())
+  student_id          Int
+  class_attendance_id Int             // the trainer's open session (classattendance.id)
+  timetable_slot_id   String?
+  class_id            Int
+  subject_id          Int
+  date                DateTime        @db.Date
+  check_in_time       DateTime        @default(now())
+  check_in_method     String          @db.VarChar(20) // 'fingerprint' | 'nfc'
+  kiosk_device_id     Int?
+  created_at          DateTime        @default(now())
+  student             Student         @relation(fields: [student_id], references: [id], onDelete: Cascade)
+  classattendance     classattendance @relation(fields: [class_attendance_id], references: [id], onDelete: Cascade)
+
+  @@unique([student_id, class_attendance_id]) // one check-in per student per session
+  @@index([class_id, date])
+  @@index([date])
+  @@index([subject_id])
+  @@index([timetable_slot_id])
 }
