@@ -1,0 +1,17 @@
+{
+  "name": "tams-bridge",
+  "version": "1.0.0",
+  "description": "Sends students and classes from the school ERP (SQL Server) to TAMS",
+  "private": true,
+  "main": "bridge.js",
+  "scripts": {
+    "check": "node bridge.js check",
+    "sync": "node bridge.js sync"
+  },
+  "dependencies": {
+    "mssql": "^12.2.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
