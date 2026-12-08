@@ -673,12 +673,29 @@ model Student {
   lastSyncedAt   DateTime 
   nfcCardId       String?                  @unique @db.VarChar(32) 
   classAttendance     studentclassattendance[]
+  biometrics      studentbiometricenrollments[]
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
 
   @@index([erpClassCode])
   @@index([status])
   @@index([fullName])
+}
+
+model studentbiometricenrollments {
+  id              Int      @id @default(autoincrement())
+  student_id      Int
+  finger_index    Int                    // 1 or 2
+  template        String   @db.Text      // base64
+  is_active       Boolean  @default(true)
+  enrolled_by     Int?                   // users.id of the admin who enrolled it
+  kiosk_device_id Int?
+  enrolled_at     DateTime @default(now())
+  updated_at      DateTime @updatedAt
+  student         Student  @relation(fields: [student_id], references: [id], onDelete: Cascade)
+ 
+  @@unique([student_id, finger_index])
+  @@index([updated_at])
 }
 
 /// One row per sync attempt, for the dashboard and for debugging.
