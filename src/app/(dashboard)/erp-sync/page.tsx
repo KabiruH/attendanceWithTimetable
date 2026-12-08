@@ -19,7 +19,7 @@ type Run<T> = {
 type Report = {
   TERMS: Run<unknown>;
   DEPARTMENTS: Run<{ created: string[]; linked: string[]; differences: { erp: string; tams: string }[]; tamsOnly: string[]; unchanged: number }>;
-  SUBJECTS: Run<{ received: number; matchedInTams: number; nameDifferences: { code: string; erp: string; tams: string }[] }>;
+  SUBJECTS: Run<{ received: number; matchedInTams: number; created?: number; createdInactive?: number; nameDifferences: { code: string; erp: string; tams: string }[] }>;
   STAFF: Run<{ received: number; linked: number; added: number; autoAdd: boolean }>;
   CLASSES: Run<{ created: number; renamed: number; needsDepartment: { code: string }[] }>;
   STUDENTS: Run<unknown>;
@@ -185,9 +185,19 @@ export default function ErpSyncPage() {
             {!s?.details ? <Empty /> : (
               <div className="space-y-2 text-sm text-slate-700">
                 <p>
-                  {s.details.received.toLocaleString()} subjects in the ERP, {s.details.matchedInTams.toLocaleString()} matched to TAMS subjects by code.
-                  New ones are created only when a trainer assignment needs them.
+                  {s.details.received.toLocaleString()} subjects in the ERP. {s.details.matchedInTams.toLocaleString()} already in TAMS (left as they are)
+                  {(s.details.created ?? 0) > 0 && (
+                    <>, {s.details.created!.toLocaleString()} created this sync
+                      {(s.details.createdInactive ?? 0) > 0 && <> ({s.details.createdInactive!.toLocaleString()} closed in the ERP, so created inactive)</>}
+                    </>
+                  )}.
                 </p>
+                {(s.details.created ?? 0) > 0 && (
+                  <p className="rounded-md bg-blue-50 px-3 py-2 text-blue-900">
+                    New subjects start with default lesson settings (single, 1 per week). Set lesson type and sessions in{' '}
+                    <Link href="/subjects" className="underline">Subjects</Link> before generating a timetable.
+                  </p>
+                )}
                 {s.details.nameDifferences.length > 0 && (
                   <details>
                     <summary className="cursor-pointer text-amber-800">{s.details.nameDifferences.length} subjects are named differently in TAMS (left as they are)</summary>

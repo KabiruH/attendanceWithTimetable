@@ -1,8 +1,8 @@
 // src/lib/sync/erp-subjects.ts
-// ERP subjects (dbo.Subjects) are kept in ErpSubject. A TAMS subject is only
-// created when a trainer assignment needs it; existing TAMS subjects (matched by
-// code) are never changed, so lesson type, sessions per week, rooms and the
-// online setting stay as the timetable admin set them.
+// ERP subjects (dbo.Subjects) are kept in ErpSubject, and every one TAMS doesn't
+// have yet is created (subjects closed in the ERP are created inactive).
+// Existing TAMS subjects (matched by code) are never changed, so lesson type,
+// sessions per week, rooms and the online setting stay as the timetable admin set them.
 
 import { db } from '@/lib/db/db';
 import { cleanText, sameText } from '@/lib/sync/erp-run';
@@ -12,6 +12,8 @@ export type ErpSubjectRow = { Code: string; Names: string | null; Department: st
 export type SubjectStageResult = {
   received: number;
   matchedInTams: number;
+  created: number;       // new TAMS subjects this sync
+  createdInactive: number; // of those, closed in the ERP
   nameDifferences: { code: string; erp: string; tams: string }[]; // first 50
 };
 
@@ -32,7 +34,7 @@ export async function stageSubjects(rows: ErpSubjectRow[]): Promise<SubjectStage
     });
   }
   const data = Array.from(byCode.values());
-  if (!data.length) return { received: 0, matchedInTams: 0, nameDifferences: [] }; // never wipe on an empty send
+  if (!data.length) return { received: 0, matchedInTams: 0, created: 0, createdInactive: 0, nameDifferences: [] }; // never wipe on an empty send
 
   await db.erpSubject.deleteMany({});
   for (let i = 0; i < data.length; i += 2000) {
@@ -40,17 +42,45 @@ export async function stageSubjects(rows: ErpSubjectRow[]): Promise<SubjectStage
   }
 
   const tams = await db.subjects.findMany({ select: { code: true, name: true } });
+  const inTams = new Set<string>();
   let matched = 0;
   const nameDifferences: SubjectStageResult['nameDifferences'] = [];
   for (const t of tams) {
-    const e = byCode.get(t.code.trim().toUpperCase());
+    const code = t.code.trim().toUpperCase();
+    inTams.add(code);
+    const e = byCode.get(code);
     if (!e) continue;
     matched++;
     if (e.name && !sameText(e.name, t.name) && nameDifferences.length < 50) {
       nameDifferences.push({ code: t.code, erp: e.name, tams: t.name });
     }
   }
-  return { received: data.length, matchedInTams: matched, nameDifferences };
+
+  // Create every ERP subject TAMS doesn't have yet
+  const missing = data.filter(e => !inTams.has(e.code));
+  let created = 0;
+  for (let i = 0; i < missing.length; i += 500) {
+    created += (
+      await db.subjects.createMany({
+        data: missing.slice(i, i + 500).map(e => ({
+          code: e.code,
+          name: (e.name ?? e.code).slice(0, 100),
+          department: (e.department ?? 'General').slice(0, 50),
+          is_active: !e.closed,
+          created_by: 'ERP sync',
+        })),
+        skipDuplicates: true,
+      })
+    ).count;
+  }
+
+  return {
+    received: data.length,
+    matchedInTams: matched,
+    created,
+    createdInactive: missing.filter(e => e.closed).length,
+    nameDifferences,
+  };
 }
 
 export type TamsSubject = { id: number; code: string; sessions_per_week: number; lesson_type: string };

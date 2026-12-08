@@ -1,5 +1,5 @@
 // src/app/api/erp/bridge/subjects/route.ts
-// POST { rows: [...], triggeredBy } from the school's bridge: the ERP subject list, kept for trainer assignments and name checks.
+// POST { rows: [...], triggeredBy } from the school's bridge: the ERP subject list; subjects TAMS doesn't have are created.
 
 import { NextRequest, NextResponse } from 'next/server';
 import { rejectUnlessBridge } from '@/lib/sync/bridge-auth';
@@ -24,7 +24,7 @@ export async function POST(req: NextRequest) {
   try {
     const details = await withSyncRun('SUBJECTS', triggeredBy, rows.length, async () => {
       const r = await stageSubjects(rows.filter(isRow));
-      return { details: r, unchanged: r.matchedInTams };
+      return { details: r, created: r.created, unchanged: r.matchedInTams };
     });
     return NextResponse.json(details);
   } catch (err) {

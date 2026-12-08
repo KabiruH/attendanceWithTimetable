@@ -146,8 +146,8 @@ export async function syncTermsFromErp(rows: ErpTermRow[], today = eatToday()): 
         start_date: toDate(term.starts),
         end_date: toDate(term.ends),
         is_active: false,
-        working_days: template?.working_days ?? undefined,
-        holidays: undefined, // holidays are date-specific; the school adds this term's own
+        working_days: template?.working_days ?? [1, 2, 3, 4, 5], // same default as POST /api/terms
+        holidays: [], // holidays are date-specific; the school adds this term's own
         updated_at: now,
         erp_key: term.key,
         erp_synced_at: now,
