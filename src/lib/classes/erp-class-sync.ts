@@ -1,5 +1,5 @@
-// lib/classes/erp-class-sync.ts
-// Match ERP classes (dbo.Class) to TAMS classes by code.
+// src/lib/classes/erp-class-sync.ts
+// Match ERP classes (dbo.Class, as sent by the school's bridge) to TAMS classes by code.
 //   ERP Class.ID        → classes.code (trimmed, uppercased — same as /api/classes)
 //   ERP Class.names     → classes.name
 //   ERP Class.programme → classes.description
@@ -8,9 +8,8 @@
 // TAMS classes are never deleted or deactivated here: they carry timetable data.
 
 import { db } from '@/lib/db/db';
-import { getErpPool } from '@/lib/erp';
 
-type ErpClassRow = {
+export type ErpClassRow = {
   ID: string;
   names: string | null;
   programme: string | null;
@@ -34,31 +33,46 @@ export type ClassSyncPreview = {
   notActiveInErp: { id: number; code: string; name: string; erpStatus: string }[];
   notInErp: { id: number; code: string; name: string }[];
   departments: string[]; // values to choose from in the preview
+  receivedAt: string | null; // when the bridge last sent classes; null = never
 };
 
 const clean = (s: string | null | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
 const norm = (s: string | null | undefined) => clean(s).toLowerCase();
 
-async function fetchErpClasses(): Promise<ErpClassRow[]> {
-  const pool = await getErpPool();
-  // Class.programme may hold the programme's ID, Code or name; prefer ID, then Code.
-  // CASTs avoid conversion errors if Programme.ID is numeric.
-  const { recordset } = await pool.request().query<ErpClassRow>(`
-    SELECT c.ID, c.names, c.programme, c.ClassStatus, p.department AS ProgDepartment
-    FROM dbo.Class c
-    OUTER APPLY (
-      SELECT TOP 1 p.department
-      FROM dbo.Programme p
-      WHERE CAST(p.ID AS nvarchar(100)) = c.programme
-         OR CAST(p.Code AS nvarchar(100)) = c.programme
-         OR p.names = c.programme
-      ORDER BY CASE
-        WHEN CAST(p.ID AS nvarchar(100)) = c.programme THEN 0
-        WHEN CAST(p.Code AS nvarchar(100)) = c.programme THEN 1
-        ELSE 2 END
-    ) p
-  `);
-  return recordset;
+/** ERP classes as last sent by the school's bridge (see saveStagedClasses). */
+async function fetchErpClasses(): Promise<{ rows: ErpClassRow[]; receivedAt: Date | null }> {
+  const staged = await db.erpClass.findMany();
+  return {
+    rows: staged.map(c => ({
+      ID: c.code,
+      names: c.name,
+      programme: c.programme,
+      ClassStatus: c.status,
+      ProgDepartment: c.department,
+    })),
+    receivedAt: staged.reduce<Date | null>((m, c) => (!m || c.receivedAt > m ? c.receivedAt : m), null),
+  };
+}
+
+/** Replace the staged ERP classes with what the bridge just sent. */
+export async function saveStagedClasses(rows: ErpClassRow[]) {
+  const receivedAt = new Date();
+  const byCode = new Map<string, ErpClassRow>();
+  for (const r of rows) {
+    const code = clean(r.ID).toUpperCase().slice(0, 50);
+    if (code) byCode.set(code, r);
+  }
+  const data = Array.from(byCode.entries()).map(([code, r]) => ({
+    code,
+    name: clean(r.names).slice(0, 200) || null,
+    programme: clean(r.programme).slice(0, 200) || null,
+    status: clean(r.ClassStatus).slice(0, 100) || null,
+    department: clean(r.ProgDepartment).slice(0, 200) || null,
+    receivedAt,
+  }));
+  if (!data.length) return 0; // never wipe the staged list because of an empty send
+  await db.$transaction([db.erpClass.deleteMany({}), db.erpClass.createMany({ data })]);
+  return data.length;
 }
 
 /**
@@ -95,7 +109,7 @@ async function departmentMatcher() {
 }
 
 export async function buildClassSyncPreview(): Promise<ClassSyncPreview> {
-  const [erpRows, tamsClasses, dept, studentCounts] = await Promise.all([
+  const [erp, tamsClasses, dept, studentCounts] = await Promise.all([
     fetchErpClasses(),
     db.classes.findMany({ select: { id: true, code: true, name: true, is_active: true } }),
     departmentMatcher(),
@@ -110,7 +124,7 @@ export async function buildClassSyncPreview(): Promise<ClassSyncPreview> {
     studentCounts.map(s => [clean(s.erpClassCode).toUpperCase(), s._count._all])
   );
   const tamsByCode = new Map(tamsClasses.map(c => [c.code.toUpperCase(), c]));
-  const erpByCode = new Map(erpRows.map(r => [clean(r.ID).toUpperCase(), r]));
+  const erpByCode = new Map(erp.rows.map(r => [clean(r.ID).toUpperCase(), r]));
 
   const create: NewClassCandidate[] = [];
   const rename: ClassSyncPreview['rename'] = [];
@@ -156,7 +170,17 @@ export async function buildClassSyncPreview(): Promise<ClassSyncPreview> {
     }
   }
 
-  return { create, rename, unchanged, notActiveInErp, notInErp, departments: dept.options };
+  // Before the bridge has ever sent classes, report nothing rather than
+  // calling every TAMS class "not in the ERP".
+  if (!erp.rows.length) {
+    return { create: [], rename: [], unchanged: 0, notActiveInErp: [], notInErp: [], departments: dept.options, receivedAt: null };
+  }
+
+  return {
+    create, rename, unchanged, notActiveInErp, notInErp,
+    departments: dept.options,
+    receivedAt: erp.receivedAt?.toISOString() ?? null,
+  };
 }
 
 export type ClassSyncApply = {
@@ -219,12 +243,19 @@ export async function applyClassSync(choice: ClassSyncApply, userName: string) {
       await db.classes.updateMany({ where: { code: { in: unchangedCodes } }, data: { erp_synced_at: now } });
     }
 
+    // Classes with active students that still need an admin to pick a department
+    const createdCodes = new Set(toCreate.map(c => c.cand.code));
+    const needsDepartment = preview.create
+      .filter(c => c.activeStudents > 0 && !createdCodes.has(c.code))
+      .map(c => ({ code: c.code, name: c.name, activeStudents: c.activeStudents }));
+
     const result = {
       created,
       renamed,
       unchanged: preview.unchanged + (choice.applyRenames ? 0 : preview.rename.length),
       skipped: preview.create.length - created,
       notInErp: preview.notInErp.length,
+      needsDepartment,
     };
 
     await db.erpSyncRun.update({
@@ -237,6 +268,7 @@ export async function applyClassSync(choice: ClassSyncApply, userName: string) {
         updated: renamed,
         unchanged: result.unchanged,
         missing: result.notInErp,
+        details: { needsDepartment },
       },
     });
 

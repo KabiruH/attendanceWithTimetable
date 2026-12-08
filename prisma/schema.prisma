@@ -681,7 +681,7 @@ model Student {
 /// One row per sync attempt, for the dashboard and for debugging.
 model ErpSyncRun {
   id          Int           @id @default(autoincrement())
-  entity      String        @db.VarChar(50) // "STUDENTS" for now; later CLASSES, TERMS, REGISTRATIONS
+  entity      String        @db.VarChar(50)
   status      ErpSyncStatus @default(RUNNING)
   triggeredBy String?       @db.VarChar(100)
   fetched     Int           @default(0)
@@ -690,9 +690,9 @@ model ErpSyncRun {
   unchanged   Int           @default(0)
   missing     Int           @default(0)
   error       String?       @db.Text
+  details     Json?
   startedAt   DateTime      @default(now())
   finishedAt  DateTime?
-
   @@index([entity, startedAt])
 }
 
@@ -717,4 +717,23 @@ model studentclassattendance {
   @@index([date])
   @@index([subject_id])
   @@index([timetable_slot_id])
+}
+
+model ErpClass {
+  code       String   @id @db.VarChar(50)  // Class.ID, trimmed and uppercased
+  name       String?  @db.VarChar(200)     // Class.names
+  programme  String?  @db.VarChar(200)     // Class.programme
+  status     String?  @db.VarChar(100)     // Class.ClassStatus
+  department String?  @db.VarChar(200)     // Programme.department
+  receivedAt DateTime
+}
+ 
+model ErpBridgeState {
+  id              Int       @id @default(1)
+  lastSeenAt      DateTime?
+  hostname        String?   @db.VarChar(100)
+  version         String?   @db.VarChar(20)
+  institution     String?   @db.VarChar(200)
+  syncRequestedAt DateTime?
+  requestedBy     String?   @db.VarChar(100)
 }

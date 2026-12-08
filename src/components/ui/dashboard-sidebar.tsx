@@ -164,12 +164,6 @@ export function DashboardSidebar() {
       type: 'link'
     },
     {
-      label: 'Students',
-      icon: <UsersRound size={20} />,
-      href: '/students',
-      type: 'link'
-    },
-    {
       label: 'Profile',
       icon: <UserIcon size={20} />,
       href: '/profile',

@@ -1,4 +1,4 @@
-// components/classes/SyncClassesFromErp.tsx
+// src/components/classes/SyncClassesFromErp.tsx
 'use client';
 
 import { useMemo, useState } from 'react';
@@ -20,6 +20,7 @@ type Preview = {
   notActiveInErp: { id: number; code: string; name: string; erpStatus: string }[];
   notInErp: { id: number; code: string; name: string }[];
   departments: string[];
+  receivedAt: string | null;
 };
 
 type Result = { created: number; renamed: number; unchanged: number; skipped: number; notInErp: number };
@@ -110,7 +111,11 @@ export function SyncClassesFromErp({ onSynced }: { onSynced?: () => void }) {
             <div className="flex items-center justify-between border-b border-slate-200 px-6 py-4">
               <div>
                 <h2 className="text-lg font-semibold text-slate-900">Sync classes from ERP</h2>
-                <p className="text-sm text-slate-500">Classes are matched by code. Nothing changes until you click Apply.</p>
+                <p className="text-sm text-slate-500">
+                  Classes are matched by code. Nothing changes until you click Apply.
+                  {preview?.receivedAt &&
+                    ` Class list from the school server, received ${new Date(preview.receivedAt).toLocaleString('en-KE', { dateStyle: 'medium', timeStyle: 'short' })}.`}
+                </p>
               </div>
               <button onClick={() => setOpen(false)} className="text-slate-400 hover:text-slate-600">
                 <X className="h-5 w-5" />
@@ -121,7 +126,7 @@ export function SyncClassesFromErp({ onSynced }: { onSynced?: () => void }) {
               {loading && (
                 <div className="py-12 text-center text-slate-500">
                   <Loader2 className="mx-auto h-6 w-6 animate-spin" />
-                  <p className="mt-2 text-sm">Reading classes from the ERP…</p>
+                  <p className="mt-2 text-sm">Loading the ERP class list…</p>
                 </div>
               )}
 
@@ -136,9 +141,16 @@ export function SyncClassesFromErp({ onSynced }: { onSynced?: () => void }) {
 
               {preview && !loading && !result && (
                 <>
-                  <p className="text-sm text-slate-600">
-                    <strong>{preview.unchanged}</strong> TAMS classes already match the ERP.
-                  </p>
+                  {!preview.receivedAt ? (
+                    <p className="rounded-md bg-amber-50 px-4 py-2 text-sm text-amber-800">
+                      The school server hasn&apos;t sent the ERP class list yet. It will after its next sync; an admin can
+                      press &ldquo;Sync now&rdquo; on the Students page to do it straight away.
+                    </p>
+                  ) : (
+                    <p className="text-sm text-slate-600">
+                      <strong>{preview.unchanged}</strong> TAMS classes already match the ERP.
+                    </p>
+                  )}
 
                   {/* New classes */}
                   <section>

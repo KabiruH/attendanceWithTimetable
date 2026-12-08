@@ -1,9 +1,9 @@
-// app/(dashboard)/students/page.tsx
+// src/app/(dashboard)/students/page.tsx
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { Search, ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
-import { SyncStudentsButton } from '@/components/students/SyncStudentsButton';
+import Link from 'next/link';
+import { Search, ChevronLeft, ChevronRight, Loader2, RefreshCw, AlertTriangle } from 'lucide-react';
 
 type StudentStatus =
   | 'ACTIVE'
@@ -32,11 +32,27 @@ interface StudentsResponse {
   totalPages: number;
 }
 
-interface SyncRun {
-  status: 'RUNNING' | 'SUCCESS' | 'FAILED';
-  startedAt: string;
-  finishedAt: string | null;
-  fetched: number;
+interface ErpStatus {
+  configured: boolean;
+  bridge: { online: boolean; lastSeenAt: string | null; institution: string | null };
+  running: boolean;
+  pendingRequestAt: string | null;
+  lastSuccessAt: string | null;
+  lastAttempt: { at: string; ok: boolean; error: string | null } | null;
+  needsDepartment: { code: string; name: string; activeStudents: number }[];
+  syncHour: number;
+}
+
+const hourLabel = (h: number) => `${h % 12 || 12}:00 ${h < 12 ? 'AM' : 'PM'}`;
+
+/** "5 minutes ago", "3 hours ago", or a date for anything older than a day. */
+function timeAgo(iso: string): string {
+  const mins = Math.round((Date.now() - new Date(iso).getTime()) / 60_000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins} minute${mins === 1 ? '' : 's'} ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 24) return `${hrs} hour${hrs === 1 ? '' : 's'} ago`;
+  return new Date(iso).toLocaleString('en-KE', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 const STATUS_OPTIONS: { value: string; label: string }[] = [
@@ -63,7 +79,9 @@ const PAGE_SIZE = 50;
 
 export default function StudentsPage() {
   const [isAdmin, setIsAdmin] = useState(false);
-  const [lastSync, setLastSync] = useState<SyncRun | null>(null);
+  const [erp, setErp] = useState<ErpStatus | null>(null);
+  const [waitingSince, setWaitingSince] = useState<string | null>(null); // "Sync now" pressed at
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -75,24 +93,18 @@ export default function StudentsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Who is looking: only admins see the sync button.
+  // Who is looking: admins and timetable admins get "Sync now" and the class banner.
   useEffect(() => {
     fetch('/api/auth/check', { credentials: 'include' })
       .then((res) => (res.ok ? res.json() : null))
-      .then((data) => setIsAdmin(data?.user?.role === 'admin'))
+      .then((data) => setIsAdmin(data?.user?.role === 'admin' || data?.user?.has_timetable_admin === true))
       .catch(() => setIsAdmin(false));
   }, []);
 
-  const loadLastSync = useCallback(async () => {
-    const res = await fetch('/api/students/sync', { credentials: 'include' });
-    if (!res.ok) return;
-    const data = await res.json();
-    setLastSync(data.runs?.[0] ?? null);
+  const loadErpStatus = useCallback(async () => {
+    const res = await fetch('/api/erp/auto-sync', { credentials: 'include' });
+    if (res.ok) setErp(await res.json());
   }, []);
-
-  useEffect(() => {
-    if (isAdmin) loadLastSync();
-  }, [isAdmin, loadLastSync]);
 
   // Debounce the search box so we don't query on every keystroke.
   useEffect(() => {
@@ -129,10 +141,57 @@ export default function StudentsPage() {
     loadStudents();
   }, [loadStudents]);
 
-  const handleSynced = () => {
-    loadStudents();
-    loadLastSync();
+  // Status on every visit (the sync itself runs from the school server, daily)
+  useEffect(() => {
+    loadErpStatus();
+  }, [loadErpStatus]);
+
+  /** "Sync now": ask the school server to sync at its next check-in (within ~2 minutes). */
+  const syncNow = async () => {
+    setSyncMessage(null);
+    const res = await fetch('/api/erp/auto-sync', { method: 'POST', credentials: 'include' });
+    if (!res.ok) {
+      setSyncMessage('Could not request a sync. Please try again.');
+      return;
+    }
+    setWaitingSince(new Date().toISOString());
   };
+
+  // While waiting, check every 10 seconds until a sync newer than the click has finished
+  useEffect(() => {
+    if (!waitingSince) return;
+    const startedWaiting = new Date(waitingSince).getTime();
+
+    const tick = async () => {
+      const res = await fetch('/api/erp/auto-sync', { credentials: 'include' });
+      if (!res.ok) return;
+      const s: ErpStatus = await res.json();
+      setErp(s);
+
+      const finished = s.lastAttempt && new Date(s.lastAttempt.at).getTime() > startedWaiting && !s.running;
+      if (finished) {
+        setWaitingSince(null);
+        setSyncMessage(
+          s.lastAttempt!.ok
+            ? 'Up to date with the ERP.'
+            : "The school server couldn't read the ERP. Students already in TAMS are unaffected."
+        );
+        loadStudents();
+      } else if (Date.now() - startedWaiting > 6 * 60_000) {
+        setWaitingSince(null);
+        setSyncMessage(
+          s.bridge.online
+            ? 'The sync is taking longer than usual. This page will show the result when it finishes.'
+            : "The school server hasn't checked in, so the sync will run when it's back online."
+        );
+      }
+    };
+
+    const t = setInterval(tick, 10_000);
+    return () => clearInterval(t);
+  }, [waitingSince, loadStudents]);
+
+  const busy = !!waitingSince || !!erp?.running;
 
   const from = result && result.total > 0 ? (result.page - 1) * result.pageSize + 1 : 0;
   const to = result ? Math.min(result.page * result.pageSize, result.total) : 0;
@@ -143,25 +202,71 @@ export default function StudentsPage() {
       <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">Students</h1>
-          <p className="text-sm text-slate-500">
-            Student records are pulled from the institution ERP.
-            {lastSync?.finishedAt && (
+          <p className="flex items-center gap-2 text-sm text-slate-500">
+            {erp?.running ? (
               <>
-                {' '}Last synced{' '}
-                {new Date(lastSync.finishedAt).toLocaleString('en-KE', {
-                  dateStyle: 'medium',
-                  timeStyle: 'short',
-                })}
-                {lastSync.status === 'FAILED' && (
-                  <span className="text-red-600"> (failed)</span>
-                )}
-                .
+                <Loader2 className="h-4 w-4 animate-spin" /> Updating from the ERP…
               </>
+            ) : waitingSince ? (
+              <>
+                <Loader2 className="h-4 w-4 animate-spin" /> Waiting for the school server to start the update…
+              </>
+            ) : erp && !erp.configured ? (
+              'The ERP connection has not been set up yet.'
+            ) : erp?.lastSuccessAt ? (
+              `Updated from the ERP ${timeAgo(erp.lastSuccessAt)}. Updates daily at ${hourLabel(erp.syncHour)}.`
+            ) : (
+              'Students are brought in from the institution ERP automatically.'
             )}
           </p>
         </div>
-        {isAdmin && <SyncStudentsButton onSynced={handleSynced} />}
+        {isAdmin && erp?.configured && (
+          <button
+            onClick={syncNow}
+            disabled={busy}
+            className="inline-flex items-center gap-2 rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-60"
+          >
+            <RefreshCw className={`h-4 w-4 ${busy ? 'animate-spin' : ''}`} />
+            Sync now
+          </button>
+        )}
       </div>
+
+      {syncMessage && (
+        <p className="rounded-md border border-slate-200 bg-slate-50 px-4 py-2 text-sm text-slate-700">{syncMessage}</p>
+      )}
+
+      {isAdmin && erp?.configured && !erp.bridge.online && (
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-800">
+          {erp.bridge.lastSeenAt
+            ? `The school server last checked in ${timeAgo(erp.bridge.lastSeenAt)}. It may be switched off or offline; updates will resume when it's back.`
+            : "The school server hasn't connected yet. Install the TAMS Bridge on the ERP server to start updates."}
+        </p>
+      )}
+
+      {isAdmin && erp?.bridge.online && erp.lastAttempt && !erp.lastAttempt.ok && !busy && (
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-800">
+          The last update ({timeAgo(erp.lastAttempt.at)}) couldn&apos;t read the ERP. It will try again
+          automatically; students already here are unaffected.
+          {erp.lastAttempt.error && <span className="block text-xs text-amber-700">Details: {erp.lastAttempt.error}</span>}
+        </p>
+      )}
+
+      {isAdmin && erp && erp.needsDepartment.length > 0 && (
+        <div className="flex flex-col gap-2 rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900 md:flex-row md:items-center md:justify-between">
+          <span className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+            {erp.needsDepartment.length} new class{erp.needsDepartment.length === 1 ? '' : 'es'} from the ERP need
+            {erp.needsDepartment.length === 1 ? 's' : ''} a department before{' '}
+            {erp.needsDepartment.reduce((n, c) => n + c.activeStudents, 0).toLocaleString()} students can be tracked:{' '}
+            {erp.needsDepartment.slice(0, 5).map(c => c.code).join(', ')}
+            {erp.needsDepartment.length > 5 && '…'}
+          </span>
+          <Link href="/classes" className="whitespace-nowrap font-medium text-blue-700 hover:underline">
+            Review classes →
+          </Link>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-col gap-3 md:flex-row">
@@ -229,8 +334,8 @@ export default function StudentsPage() {
                   {debouncedSearch || classCode || status
                     ? 'No students match these filters.'
                     : isAdmin
-                      ? 'No students yet. Use "Sync students from ERP" to pull them in.'
-                      : 'No students yet. Ask an administrator to sync students from the ERP.'}
+                      ? 'No students yet. Click "Sync now" to bring them in from the ERP.'
+                      : 'No students yet. They will appear once the ERP connection is set up.'}
                 </td>
               </tr>
             ) : (

@@ -1,12 +1,18 @@
-import { Prisma, StudentStatus } from "@prisma/client";
-import { db } from "@/lib/db/db";
-import { getErpPool, sql } from "@/lib/erp";
+// src/lib/students/sync.ts
+// Students arrive from the school's bridge in batches:
+//   start  → opens a sync run
+//   batch  → up to ~1,000 rows of dbo.Register (AdmnNo, names, class, StudStatus)
+//   finish → flags students the ERP no longer has, closes the run
+// The run's startedAt stamps every student seen, so "missing" is simply
+// "not stamped by this run".
 
-const ERP_BATCH_SIZE = 1000; // rows per query to the ERP
-const UPDATE_CHUNK = 200; // rows per Prisma transaction
-const STALE_RUN_MS = 15 * 60 * 1000; // a RUNNING row older than this is treated as dead
+import { Prisma, StudentStatus } from '@prisma/client';
+import { db } from '@/lib/db/db';
 
-type ErpStudentRow = {
+const UPDATE_CHUNK = 200;
+const STALE_RUN_MS = 15 * 60 * 1000;
+
+export type ErpStudentRow = {
   AdmnNo: string;
   names: string | null;
   class: string | null;
@@ -23,215 +29,177 @@ type MappedStudent = {
   status: StudentStatus;
 };
 
-type ExistingStudent = {
-  admnNo: string;
-  fullName: string;
-  erpClassCode: string | null;
-  erpStatus: string | null;
-  missingFromErp: boolean;
-};
-
 export class SyncInProgressError extends Error {
   constructor() {
-    super("A student sync is already running");
+    super('A student sync is already running');
   }
 }
 
-export type StudentSyncResult = {
-  runId: number;
-  fetched: number;
-  created: number;
-  updated: number;
-  unchanged: number;
-  missing: number;
-  durationMs: number;
-};
-
 /** ERP status strings are free text ("Hold By HOD MECHANICAL"), so match loosely. */
 export function normaliseStatus(raw: string | null): StudentStatus {
-  const s = (raw ?? "").trim().toLowerCase();
-  if (s === "active") return StudentStatus.ACTIVE;
-  if (s.startsWith("hold")) return StudentStatus.ON_HOLD;
-  if (s === "attachment") return StudentStatus.ATTACHMENT;
-  if (s === "deferred") return StudentStatus.DEFERRED;
-  if (s === "completed") return StudentStatus.COMPLETED;
-  if (s === "dropped") return StudentStatus.DROPPED;
+  const s = (raw ?? '').trim().toLowerCase();
+  if (s === 'active') return StudentStatus.ACTIVE;
+  if (s.startsWith('hold')) return StudentStatus.ON_HOLD;
+  if (s === 'attachment') return StudentStatus.ATTACHMENT;
+  if (s === 'deferred') return StudentStatus.DEFERRED;
+  if (s === 'completed') return StudentStatus.COMPLETED;
+  if (s === 'dropped') return StudentStatus.DROPPED;
   return StudentStatus.UNKNOWN;
 }
 
 const clean = (v: string | null | undefined): string | null => {
-  const t = (v ?? "").replace(/\s+/g, " ").trim();
+  const t = (v ?? '').replace(/\s+/g, ' ').trim();
   return t.length ? t : null;
 };
 
 function mapRow(row: ErpStudentRow): MappedStudent | null {
-  // Trim only: AdmnNo must stay byte-for-byte joinable back to the ERP.
-  const admnNo = (row.AdmnNo ?? "").trim();
+  // Trim only: AdmnNo must stay joinable back to the ERP.
+  const admnNo = (row.AdmnNo ?? '').trim();
   if (!admnNo) return null;
 
   const fullName = clean(row.names) ?? admnNo;
-  const parts = fullName.split(" ");
+  const parts = fullName.split(' ');
   const erpStatus = clean(row.StudStatus);
 
   return {
-    admnNo,
-    fullName,
-    firstName: clean(row.names) ? parts[0] : null,
-    lastName: parts.length > 1 ? parts[parts.length - 1] : null,
-    erpClassCode: clean(row.class),
-    erpStatus,
+    admnNo: admnNo.slice(0, 100),
+    fullName: fullName.slice(0, 200),
+    firstName: clean(row.names) ? parts[0].slice(0, 100) : null,
+    lastName: parts.length > 1 ? parts[parts.length - 1].slice(0, 100) : null,
+    erpClassCode: clean(row.class)?.slice(0, 100) ?? null,
+    erpStatus: erpStatus?.slice(0, 200) ?? null,
     status: normaliseStatus(erpStatus),
   };
 }
 
-// MySQL's default collation is case-insensitive, so key the lookup the same way.
+// MySQL's default collation is case-insensitive, so key lookups the same way.
 const key = (admnNo: string) => admnNo.toLowerCase();
 
-export async function syncStudentsFromErp(
-  triggeredBy?: string
-): Promise<StudentSyncResult> {
+async function activeRun(runId: number) {
+  const run = await db.erpSyncRun.findUnique({ where: { id: runId } });
+  if (!run || run.entity !== 'STUDENTS' || run.status !== 'RUNNING') {
+    throw new Error('This sync run is no longer active');
+  }
+  return run;
+}
+
+export async function startStudentRun(triggeredBy: string) {
   const running = await db.erpSyncRun.findFirst({
-    where: {
-      entity: "STUDENTS",
-      status: "RUNNING",
-      startedAt: { gt: new Date(Date.now() - STALE_RUN_MS) },
-    },
+    where: { status: 'RUNNING', startedAt: { gt: new Date(Date.now() - STALE_RUN_MS) } },
   });
   if (running) throw new SyncInProgressError();
+  return db.erpSyncRun.create({ data: { entity: 'STUDENTS', triggeredBy } });
+}
 
-  const run = await db.erpSyncRun.create({
-    data: { entity: "STUDENTS", triggeredBy },
-  });
+export async function applyStudentBatch(runId: number, rows: ErpStudentRow[]) {
+  const run = await activeRun(runId);
   const syncedAt = run.startedAt;
-  const counts = { fetched: 0, created: 0, updated: 0, unchanged: 0, missing: 0 };
 
-  try {
-    const pool = await getErpPool();
+  // Map and de-duplicate within the batch
+  const byKey = new Map<string, MappedStudent>();
+  for (const r of rows) {
+    const m = mapRow(r);
+    if (m) byKey.set(key(m.admnNo), m);
+  }
+  const mapped = Array.from(byKey.values());
+  if (!mapped.length) return { created: 0, updated: 0, unchanged: 0 };
 
-    // Everything we already hold, so each ERP row is compared in memory.
-    const existing = new Map<string, ExistingStudent>(
-      (
-        await db.student.findMany({
-          select: {
-            admnNo: true,
-            fullName: true,
-            erpClassCode: true,
-            erpStatus: true,
-            missingFromErp: true,
-          },
+  const existing = new Map(
+    (
+      await db.student.findMany({
+        where: { admnNo: { in: mapped.map(m => m.admnNo) } },
+        select: { admnNo: true, fullName: true, erpClassCode: true, erpStatus: true, missingFromErp: true },
+      })
+    ).map(s => [key(s.admnNo), s])
+  );
+
+  const toCreate: Prisma.StudentCreateManyInput[] = [];
+  const toUpdate: MappedStudent[] = [];
+  const unchanged: string[] = [];
+
+  for (const s of mapped) {
+    const prev = existing.get(key(s.admnNo));
+    if (!prev) toCreate.push({ ...s, lastSyncedAt: syncedAt });
+    else if (
+      prev.fullName !== s.fullName ||
+      prev.erpClassCode !== s.erpClassCode ||
+      prev.erpStatus !== s.erpStatus ||
+      prev.missingFromErp
+    ) toUpdate.push(s);
+    else unchanged.push(prev.admnNo);
+  }
+
+  let created = 0;
+  if (toCreate.length) {
+    created = (await db.student.createMany({ data: toCreate, skipDuplicates: true })).count;
+  }
+
+  for (let i = 0; i < toUpdate.length; i += UPDATE_CHUNK) {
+    const chunk = toUpdate.slice(i, i + UPDATE_CHUNK);
+    await db.$transaction(
+      chunk.map(s =>
+        db.student.update({
+          where: { admnNo: s.admnNo },
+          data: { ...s, missingFromErp: false, lastSyncedAt: syncedAt },
         })
-      ).map((s: ExistingStudent) => [key(s.admnNo), s] as const)
+      )
     );
+  }
 
-    // Keyset paging: stable even if rows are added mid-sync, and never deep-OFFSETs.
-    let lastAdmnNo = "";
-    for (;;) {
-      const { recordset } = await pool
-        .request()
-        .input("last", sql.NVarChar(100), lastAdmnNo)
-        .input("size", sql.Int, ERP_BATCH_SIZE)
-        .query<ErpStudentRow>(
-          `SELECT TOP (@size) AdmnNo, names, class, StudStatus
-             FROM dbo.Register
-            WHERE AdmnNo > @last
-            ORDER BY AdmnNo`
-        );
+  if (unchanged.length) {
+    await db.student.updateMany({ where: { admnNo: { in: unchanged } }, data: { lastSyncedAt: syncedAt } });
+  }
 
-      if (recordset.length === 0) break;
-      counts.fetched += recordset.length;
-      lastAdmnNo = recordset[recordset.length - 1].AdmnNo;
+  await db.erpSyncRun.update({
+    where: { id: runId },
+    data: {
+      fetched: { increment: rows.length },
+      created: { increment: created },
+      updated: { increment: toUpdate.length },
+      unchanged: { increment: unchanged.length },
+    },
+  });
 
-      const toCreate: Prisma.StudentCreateManyInput[] = [];
-      const toUpdate: MappedStudent[] = [];
-      const unchanged: string[] = [];
+  return { created, updated: toUpdate.length, unchanged: unchanged.length };
+}
 
-      for (const row of recordset) {
-        const s = mapRow(row);
-        if (!s) continue;
-        const prev = existing.get(key(s.admnNo));
+export async function finishStudentRun(runId: number, totalSent: number) {
+  const run = await activeRun(runId);
 
-        if (!prev) {
-          toCreate.push({ ...s, lastSyncedAt: syncedAt });
-          existing.set(key(s.admnNo), {
-            admnNo: s.admnNo,
-            fullName: s.fullName,
-            erpClassCode: s.erpClassCode,
-            erpStatus: s.erpStatus,
-            missingFromErp: false,
-          }); // guards duplicate AdmnNos
-        } else if (
-          prev.fullName !== s.fullName ||
-          prev.erpClassCode !== s.erpClassCode ||
-          prev.erpStatus !== s.erpStatus ||
-          prev.missingFromErp
-        ) {
-          toUpdate.push(s);
-        } else {
-          unchanged.push(prev.admnNo);
-        }
-      }
-
-      if (toCreate.length) {
-        const { count } = await db.student.createMany({
-          data: toCreate,
-          skipDuplicates: true,
-        });
-        counts.created += count;
-      }
-
-      for (let i = 0; i < toUpdate.length; i += UPDATE_CHUNK) {
-        const chunk = toUpdate.slice(i, i + UPDATE_CHUNK);
-        await db.$transaction(
-          chunk.map((s) =>
-            db.student.update({
-              where: { admnNo: s.admnNo },
-              data: { ...s, missingFromErp: false, lastSyncedAt: syncedAt },
-            })
-          )
-        );
-        counts.updated += chunk.length;
-      }
-
-      if (unchanged.length) {
-        await db.student.updateMany({
-          where: { admnNo: { in: unchanged } },
-          data: { lastSyncedAt: syncedAt },
-        });
-        counts.unchanged += unchanged.length;
-      }
-    }
-
-    // Only flag missing students after a sync that actually returned data;
-    // an empty result usually means a wrong DB, not that everyone left.
-    if (counts.fetched > 0) {
-      const { count } = await db.student.updateMany({
-        where: { lastSyncedAt: { lt: syncedAt }, missingFromErp: false },
+  // Only flag missing students after a sync that actually sent data;
+  // zero rows usually means a wrong database, not that everyone left.
+  let missing = 0;
+  if (totalSent > 0) {
+    missing = (
+      await db.student.updateMany({
+        where: { lastSyncedAt: { lt: run.startedAt }, missingFromErp: false },
         data: { missingFromErp: true },
-      });
-      counts.missing = count;
-    }
+      })
+    ).count;
+  }
 
-    const finishedAt = new Date();
-    await db.erpSyncRun.update({
-      where: { id: run.id },
-      data: { ...counts, status: "SUCCESS", finishedAt },
-    });
+  return db.erpSyncRun.update({
+    where: { id: runId },
+    data: { status: 'SUCCESS', finishedAt: new Date(), missing },
+  });
+}
 
-    return {
-      runId: run.id,
-      ...counts,
-      durationMs: finishedAt.getTime() - syncedAt.getTime(),
-    };
-  } catch (err) {
-    await db.erpSyncRun.update({
-      where: { id: run.id },
-      data: {
-        ...counts,
-        status: "FAILED",
-        finishedAt: new Date(),
-        error: err instanceof Error ? err.message : String(err),
-      },
+/** Record a failed sync, either an open run or one that never got to start. */
+export async function failSync(
+  runId: number | null,
+  error: string,
+  triggeredBy: string,
+  entity: 'STUDENTS' | 'CLASSES' = 'STUDENTS'
+) {
+  const message = error.slice(0, 2000);
+  if (runId) {
+    await db.erpSyncRun.updateMany({
+      where: { id: runId, status: 'RUNNING' },
+      data: { status: 'FAILED', finishedAt: new Date(), error: message },
     });
-    throw err;
+  } else {
+    await db.erpSyncRun.create({
+      data: { entity, triggeredBy, status: 'FAILED', finishedAt: new Date(), error: message },
+    });
   }
 }
