@@ -19,6 +19,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { ErpTermsReport } from '@/components/terms/ErpTermsReport';
 
 interface Term {
   id: number;
@@ -178,6 +179,7 @@ const [selectedTermForCopy, setSelectedTermForCopy] = useState<Term | null>(null
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}
+<ErpTermsReport />
 
 <TermsTable
   terms={terms}

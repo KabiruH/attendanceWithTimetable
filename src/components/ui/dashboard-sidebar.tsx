@@ -27,6 +27,7 @@ import {
   BookOpen,
   Laptop,
   UsersRound,
+  RefreshCw,
 } from "lucide-react";
 import { usePathname, useRouter } from 'next/navigation';
 import Link from 'next/link';
@@ -97,7 +98,7 @@ export function DashboardSidebar() {
 
   // Auto-expand admin menu if on an admin page
   useEffect(() => {
-    const adminPaths = ['/departments', '/users', '/login-logs'];
+    const adminPaths = ['/departments', '/users', '/login-logs', '/erp-sync', '/timetable/settings'];
     if (adminPaths.some(path => pathname.startsWith(path))) {
       setIsAdminOpen(true);
     }
@@ -260,6 +261,9 @@ export function DashboardSidebar() {
       icon: <Shield size={18} />,
       href: '/login-logs'
     },
+    { label: 'ERP Sync', 
+      icon: <RefreshCw size={18} />, 
+      href: '/erp-sync' },
     {
       label: 'Timetable Settings',
       icon: <Settings size={18} />,

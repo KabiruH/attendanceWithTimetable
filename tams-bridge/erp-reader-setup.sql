@@ -1,3 +1,4 @@
+-- tams-bridge/erp-reader-setup.sql
 /*
   TAMS read-only access to a school's ERP database.
   Normally run by setup-erp-login.cmd, which supplies both values:
@@ -31,6 +32,8 @@ GO
 -- settings, so only the columns TAMS uses are readable.
 GRANT SELECT ON dbo.Register (AdmnNo, names, class, StudStatus) TO [tams_reader];
 GRANT SELECT ON dbo.SysSetup (OrgName)                          TO [tams_reader];
+-- Staff: identity and contact columns only (no medical, bank, family or password data)
+GRANT SELECT ON dbo.hrpEmployee (EmpNo, Names, IDNo, Gender, Department, Cell, WEmail, PEmail, Terminated) TO [tams_reader];
 
 GRANT SELECT ON dbo.Class                 TO [tams_reader];
 GRANT SELECT ON dbo.ClassSchedule         TO [tams_reader];
@@ -39,6 +42,9 @@ GRANT SELECT ON dbo.Term                  TO [tams_reader];
 GRANT SELECT ON dbo.Subjects              TO [tams_reader];
 GRANT SELECT ON dbo.StudentSubject        TO [tams_reader];
 GRANT SELECT ON dbo.StudentSubjectDetails TO [tams_reader];
+GRANT SELECT ON dbo.Department            TO [tams_reader];
+GRANT SELECT ON dbo.TeacherSubject        TO [tams_reader];
+GRANT SELECT ON dbo.TeacherSubjectDetails TO [tams_reader];
 GO
 
 PRINT 'tams_reader is ready on $(ErpDb).';

@@ -160,7 +160,7 @@ model departments {
   created_at  DateTime @default(now())
   updated_at  DateTime @default(now())
   created_by  String   @db.VarChar(100)
-
+  erp_id      Int?     @unique 
   @@index([code], map: "Departments_code_idx")
   @@index([is_active], map: "Departments_is_active_idx")
 }
@@ -316,6 +316,8 @@ model terms {
   trainersubjectassignments trainersubjectassignments[]
   trainerclassassignments     trainerclassassignments[]
   timetabledrafts  timetabledrafts[]
+  erp_key                   String?   @unique @db.VarChar(100) // ERP term name, normalised; links this term to the ERP
+  erp_synced_at             DateTime?                          // last time the ERP sync saw this term
 }
 
 model timetableslots {
@@ -437,6 +439,7 @@ model users {
   created_at                  DateTime                     @default(now())
   updated_at                  DateTime                     @default(now())
   created_by                  String                       @db.VarChar(100)
+  erp_emp_no                  String?   @unique @db.VarChar(50)
   attendance                  attendance[]
   biometricenrollments        biometricenrollments[]
   biometriclogs               biometriclogs[]
@@ -454,7 +457,7 @@ model users {
   kiosk_settings_log  kiosk_settings_log[]
   leaves          leaverecords[] @relation("LeaveUser")
   leaves_granted  leaverecords[] @relation("LeaveGrantedBy")
-
+  
   // Block relations - changed User to users
   blocked_by_user         users?     @relation("BlockedUsers", fields: [blocked_by], references: [id], onDelete: SetNull)
   users_blocked           users[]    @relation("BlockedUsers")
@@ -736,4 +739,27 @@ model ErpBridgeState {
   institution     String?   @db.VarChar(200)
   syncRequestedAt DateTime?
   requestedBy     String?   @db.VarChar(100)
+  autoAddStaff    Boolean   @default(false)
+}
+
+model ErpEmployee {
+  empNo      String   @id @db.VarChar(50)
+  name       String?  @db.VarChar(100)
+  idNo       String?  @db.VarChar(50)
+  gender     String?  @db.VarChar(10)
+  department String?  @db.VarChar(100)
+  phone      String?  @db.VarChar(20)
+  email      String?  @db.VarChar(100)
+  terminated Boolean  @default(false)
+  receivedAt DateTime
+ 
+  @@index([idNo])
+}
+ 
+model ErpSubject {
+  code       String   @id @db.VarChar(100)
+  name       String?  @db.VarChar(200)
+  department String?  @db.VarChar(100)
+  closed     Boolean  @default(false)
+  receivedAt DateTime
 }

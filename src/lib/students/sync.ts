@@ -189,7 +189,7 @@ export async function failSync(
   runId: number | null,
   error: string,
   triggeredBy: string,
-  entity: 'STUDENTS' | 'CLASSES' = 'STUDENTS'
+  entity: 'STUDENTS' | 'CLASSES' | 'TERMS' | 'DEPARTMENTS' | 'SUBJECTS' | 'STAFF' | 'TRAINERS' = 'STUDENTS'
 ) {
   const message = error.slice(0, 2000);
   if (runId) {

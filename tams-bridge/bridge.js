@@ -1,6 +1,7 @@
-#!/usr/bin/env node
+// tams-bridge/bridge.js
 // TAMS Bridge
-// Runs on the school's ERP server. Reads students and classes from the ERP
+// Runs on the school's ERP server. Reads terms, departments, subjects, staff,
+// students, classes and trainer assignments from the ERP
 // (SQL Server, read-only) and sends them to TAMS over HTTPS. Nothing on the
 // school network is opened to the internet: the bridge only makes outgoing calls.
 //
@@ -15,7 +16,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const VERSION = '1.0.0';
+const VERSION = '1.2.0';
 const DIR = __dirname;
 const LOG_DIR = path.join(DIR, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'bridge.log');
@@ -41,11 +42,20 @@ function log(level, message) {
 // ── Settings from config.env ─────────────────────────────────────────────────
 function loadConfig() {
   const file = path.join(DIR, 'config.env');
-  if (!fs.existsSync(file)) {
-    throw new Error('config.env not found. Copy config.example.env to config.env and fill it in.');
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') {
+      throw new Error('config.env not found. Run setup-erp-login.cmd, or copy config.example.env to config.env and fill it in.');
+    }
+    if (e.code === 'EACCES' || e.code === 'EPERM') {
+      throw new Error('config.env is protected (it holds the ERP password). Run this from a Command Prompt or PowerShell opened as administrator.');
+    }
+    throw e;
   }
   const cfg = { ERP_DB_SERVER: 'localhost', ERP_DB_PORT: '1433' };
-  for (const raw of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
+  for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     const eq = line.indexOf('=');
@@ -99,6 +109,13 @@ async function tams(cfg, method, route, body) {
     /* non-JSON error page */
   }
   if (res.status === 401) throw new Error('TAMS rejected the bridge key. Check BRIDGE_KEY matches ERP_BRIDGE_KEY on Vercel.');
+  if (res.status === 404) {
+    throw new Error(`${cfg.TAMS_URL} does not have the bridge routes yet. Deploy the latest TAMS code there (and check TAMS_URL is this school's address).`);
+  }
+  if (res.status === 503 && json.error) throw new Error(`TAMS is not ready: ${json.error}`);
+  if (/^\s*</.test(text) && !json.error) {
+    throw new Error(`TAMS ${route.split('?')[0]} answered ${res.status} with a web page instead of data. Check TAMS_URL, and that middleware.ts lets /api/erp/bridge through without a login.`);
+  }
   if (!res.ok) throw new Error(`TAMS ${route} answered ${res.status}: ${json.error || text.slice(0, 200)}`);
   return json;
 }
@@ -144,6 +161,60 @@ async function institutionName(pool) {
 }
 
 // ── Sync ─────────────────────────────────────────────────────────────────────
+async function syncTerms(cfg, pool, triggeredBy) {
+  try {
+    // The whole Term table is small; TAMS picks the previous, current and next terms.
+    const { recordset } = await pool.request().query('SELECT ID, type, names, starts, ends FROM dbo.Term');
+    return await tams(cfg, 'POST', '/api/erp/bridge/terms', { rows: recordset, triggeredBy });
+  } catch (e) {
+    throw e; // reported by step()
+  }
+}
+
+/** Run one sync step; report a failure to TAMS but let the other steps carry on. */
+async function step(cfg, triggeredBy, stage, label, work) {
+  try {
+    const result = await work();
+    return result;
+  } catch (e) {
+    log('ERROR', `${label}: ${e.message}`);
+    await tams(cfg, 'POST', '/api/erp/bridge/fail', { stage, error: explainSqlError(e.message), triggeredBy }).catch(() => {});
+    return null;
+  }
+}
+
+async function sendRows(cfg, pool, route, query, triggeredBy) {
+  const { recordset } = await pool.request().query(query);
+  return tams(cfg, 'POST', route, { rows: recordset, triggeredBy });
+}
+
+const syncDepartments = (cfg, pool, by) =>
+  sendRows(cfg, pool, '/api/erp/bridge/departments', 'SELECT ID, names FROM dbo.Department', by);
+
+const syncSubjects = (cfg, pool, by) =>
+  sendRows(cfg, pool, '/api/erp/bridge/subjects', 'SELECT Code, Names, Department, closed FROM dbo.Subjects', by);
+
+// Only the columns TAMS needs: nothing medical, financial or family-related.
+const syncStaff = (cfg, pool, by) =>
+  sendRows(cfg, pool, '/api/erp/bridge/staff',
+    'SELECT EmpNo, Names, IDNo, Gender, Department, Cell, WEmail, PEmail, Terminated FROM dbo.hrpEmployee', by);
+
+/** Trainer assignments for the terms TAMS linked (previous, current, next). */
+async function syncTrainers(cfg, pool, by, termNames) {
+  const sql = require('mssql');
+  const keys = Array.from(new Set(termNames.map(n => n.toLowerCase().replace(/\s+/g, ''))));
+  if (!keys.length) return { skipped: true };
+  const request = pool.request();
+  keys.forEach((k, i) => request.input(`t${i}`, sql.NVarChar(150), k));
+  const { recordset } = await request.query(`
+    SELECT ts.EmpNo, ts.Term, d.Class, d.Subject
+    FROM dbo.TeacherSubject ts
+    JOIN dbo.TeacherSubjectDetails d ON d.Ref = ts.ID
+    WHERE LOWER(REPLACE(REPLACE(REPLACE(ts.Term, ' ', ''), CHAR(9), ''), CHAR(160), ''))
+          IN (${keys.map((_, i) => `@t${i}`).join(', ')})`);
+  return tams(cfg, 'POST', '/api/erp/bridge/trainers', { rows: recordset, triggeredBy: by });
+}
+
 async function syncStudents(cfg, pool, triggeredBy) {
   const sql = require('mssql');
   const { runId } = await tams(cfg, 'POST', '/api/erp/bridge/students', { action: 'start', triggeredBy });
@@ -190,8 +261,7 @@ async function syncClasses(cfg, pool, triggeredBy) {
       ) p`);
     return await tams(cfg, 'POST', '/api/erp/bridge/classes', { rows: recordset, triggeredBy });
   } catch (e) {
-    await tams(cfg, 'POST', '/api/erp/bridge/fail', { stage: 'classes', error: explainSqlError(e.message), triggeredBy }).catch(() => {});
-    throw e;
+    throw e; // reported by step()
   }
 }
 
@@ -208,10 +278,36 @@ async function runSync(cfg, triggeredBy) {
     if (name) writeState({ institution: name });
 
     const started = Date.now();
-    const s = await syncStudents(cfg, pool, triggeredBy);
+    const by = triggeredBy;
+
+    // Order matters: each step can then find what it links to.
+    const t = await step(cfg, by, 'terms', 'Terms', () => syncTerms(cfg, pool, by));
+    if (t) {
+      const summary = (t.items || []).map(i => `${i.erpName} (${i.position}, ${i.action}${i.differences.length ? ', differs' : ''})`).join('; ');
+      log('INFO', `Terms: ${summary || 'none in range'}${(t.duplicates || []).length ? `; skipped duplicates: ${t.duplicates.join(', ')}` : ''}`);
+    }
+
+    const d = await step(cfg, by, 'departments', 'Departments', () => syncDepartments(cfg, pool, by));
+    if (d) log('INFO', `Departments: ${d.created.length} new, ${d.linked.length + d.unchanged} linked`);
+
+    const sub = await step(cfg, by, 'subjects', 'Subjects', () => syncSubjects(cfg, pool, by));
+    if (sub) log('INFO', `Subjects: ${sub.received} in ERP, ${sub.matchedInTams} matched in TAMS`);
+
+    const st = await step(cfg, by, 'staff', 'Staff', () => syncStaff(cfg, pool, by));
+    if (st) log('INFO', `Staff: ${st.received} in ERP, ${st.linked} newly linked, ${st.added} added to TAMS`);
+
+    const s = await syncStudents(cfg, pool, by);
     log('INFO', `Students: ${s.fetched} read, ${s.created} new, ${s.updated} updated, ${s.missing} no longer in ERP`);
-    const c = await syncClasses(cfg, pool, triggeredBy);
-    log('INFO', `Classes: ${c.stored} read, ${c.created} new, ${c.renamed} renamed, ${(c.needsDepartment || []).length} need a department in TAMS`);
+
+    const c = await step(cfg, by, 'classes', 'Classes', () => syncClasses(cfg, pool, by));
+    if (c) log('INFO', `Classes: ${c.stored} read, ${c.created} new, ${c.renamed} renamed, ${(c.needsDepartment || []).length} need a department in TAMS`);
+
+    if (t && (t.items || []).length) {
+      const tr = await step(cfg, by, 'trainers', 'Trainer assignments', () => syncTrainers(cfg, pool, by, t.items.map(i => i.erpName)));
+      if (tr) log('INFO', `Trainer assignments: ${tr.added} added, ${tr.alreadyInTams} already in TAMS, ${tr.conflicts.length} conflicts, ${tr.unplaced.reduce((n, u) => n + u.count, 0)} not placed`);
+    } else {
+      log('INFO', 'Trainer assignments: skipped (no terms linked)');
+    }
     log('INFO', `Sync finished in ${Math.round((Date.now() - started) / 1000)}s`);
   } finally {
     await pool.close().catch(() => {});
@@ -248,6 +344,11 @@ async function check(cfg) {
     if (name) writeState({ institution: name });
 
     const probes = [
+      ['Terms', 'SELECT COUNT(*) AS v FROM dbo.Term'],
+      ['Departments', 'SELECT COUNT(*) AS v FROM dbo.Department'],
+      ['Subjects', 'SELECT COUNT(*) AS v FROM dbo.Subjects'],
+      ['Staff', 'SELECT COUNT(EmpNo) AS v FROM dbo.hrpEmployee'],
+      ['Trainer assignments', 'SELECT COUNT(*) AS v FROM dbo.TeacherSubjectDetails'],
       ['Active students', "SELECT COUNT(*) AS v FROM dbo.Register WHERE StudStatus = 'Active'"],
       ['Active classes', "SELECT COUNT(*) AS v FROM dbo.Class WHERE ClassStatus = 'Active'"],
       ['Programmes', 'SELECT COUNT(*) AS v FROM dbo.Programme'],
