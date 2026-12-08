@@ -16,7 +16,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const DIR = __dirname;
 const LOG_DIR = path.join(DIR, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'bridge.log');
@@ -69,6 +69,7 @@ function loadConfig() {
   const missing = REQUIRED.filter(k => !cfg[k]);
   if (missing.length) throw new Error(`Missing in config.env: ${missing.join(', ')}`);
   cfg.TAMS_URL = cfg.TAMS_URL.replace(/\/+$/, '');
+  if (cfg.TAMS_URL_BACKUP) cfg.TAMS_URL_BACKUP = cfg.TAMS_URL_BACKUP.replace(/\/+$/, '');
   return cfg;
 }
 
@@ -89,17 +90,28 @@ function writeState(patch) {
 }
 
 // ── TAMS (HTTPS) ─────────────────────────────────────────────────────────────
-async function tams(cfg, method, route, body) {
+// TAMS_URL is the main address; TAMS_URL_BACKUP (optional) is tried only when
+// the main one can't be reached (no answer, timeout, or a 502/503/504 gateway
+// error). A wrong key or a missing route is a setup problem, so it is reported
+// as it is instead of being hidden by switching addresses.
+
+const tamsUrls = cfg => [cfg.TAMS_URL, cfg.TAMS_URL_BACKUP].filter(Boolean);
+let preferred = 0; // the address that last answered, for the rest of this run
+
+/** One request to one TAMS address. Errors carry .unreachable when a backup should be tried. */
+async function tamsAt(cfg, base, method, route, body) {
   let res;
   try {
-    res = await fetch(cfg.TAMS_URL + route, {
+    res = await fetch(base + route, {
       method,
       headers: { 'content-type': 'application/json', 'x-bridge-key': cfg.BRIDGE_KEY },
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(120_000),
     });
   } catch (e) {
-    throw new Error(`Cannot reach TAMS at ${cfg.TAMS_URL} (${e.cause?.code || e.message}). Check the internet connection and TAMS_URL.`);
+    const err = new Error(`Cannot reach TAMS at ${base} (${e.cause?.code || e.message}). Check the internet connection and the TAMS address.`);
+    err.unreachable = true;
+    throw err;
   }
   const text = await res.text();
   let json = {};
@@ -108,16 +120,43 @@ async function tams(cfg, method, route, body) {
   } catch {
     /* non-JSON error page */
   }
-  if (res.status === 401) throw new Error('TAMS rejected the bridge key. Check BRIDGE_KEY matches ERP_BRIDGE_KEY on Vercel.');
+  if ([502, 503, 504].includes(res.status) && !json.error) {
+    const err = new Error(`TAMS at ${base} is not responding (${res.status}).`);
+    err.unreachable = true;
+    throw err;
+  }
+  if (res.status === 401) throw new Error(`TAMS at ${base} rejected the bridge key. Check BRIDGE_KEY matches ERP_BRIDGE_KEY on Vercel.`);
   if (res.status === 404) {
-    throw new Error(`${cfg.TAMS_URL} does not have the bridge routes yet. Deploy the latest TAMS code there (and check TAMS_URL is this school's address).`);
+    throw new Error(`${base} does not have the bridge routes yet. Deploy the latest TAMS code there (and check the address is this school's TAMS).`);
   }
   if (res.status === 503 && json.error) throw new Error(`TAMS is not ready: ${json.error}`);
   if (/^\s*</.test(text) && !json.error) {
-    throw new Error(`TAMS ${route.split('?')[0]} answered ${res.status} with a web page instead of data. Check TAMS_URL, and that middleware.ts lets /api/erp/bridge through without a login.`);
+    throw new Error(`TAMS ${route.split('?')[0]} answered ${res.status} with a web page instead of data. Check the TAMS address, and that middleware.ts lets /api/erp/bridge through without a login.`);
   }
   if (!res.ok) throw new Error(`TAMS ${route} answered ${res.status}: ${json.error || text.slice(0, 200)}`);
   return json;
+}
+
+/** A request to TAMS, falling back to the backup address if the main one can't be reached. */
+async function tams(cfg, method, route, body) {
+  const urls = tamsUrls(cfg);
+  const order = [preferred, ...urls.keys()].filter((v, i, a) => v < urls.length && a.indexOf(v) === i);
+  let lastError;
+  for (const i of order) {
+    try {
+      const result = await tamsAt(cfg, urls[i], method, route, body);
+      if (i !== preferred) {
+        log('INFO', `Using the ${i === 0 ? 'main' : 'backup'} TAMS address: ${urls[i]}`);
+        preferred = i;
+      }
+      return result;
+    } catch (e) {
+      lastError = e;
+      if (!e.unreachable) throw e;
+      if (i === 0 && urls.length > 1) log('INFO', `${e.message} Trying the backup address.`);
+    }
+  }
+  throw lastError;
 }
 
 // ── ERP (SQL Server) ─────────────────────────────────────────────────────────
@@ -367,14 +406,17 @@ async function check(cfg) {
     if (pool) await pool.close().catch(() => {});
   }
 
-  try {
-    const q = new URLSearchParams({ hostname: os.hostname(), version: VERSION });
-    const { institution } = readState();
-    if (institution) q.set('institution', institution);
-    await tams(cfg, 'GET', `/api/erp/bridge/poll?${q}`);
-    line(true, 'TAMS connection', cfg.TAMS_URL);
-  } catch (e) {
-    line(false, 'TAMS connection', e.message);
+  const q = new URLSearchParams({ hostname: os.hostname(), version: VERSION });
+  const { institution } = readState();
+  if (institution) q.set('institution', institution);
+  for (const [label, url] of [['TAMS connection', cfg.TAMS_URL], ['TAMS backup address', cfg.TAMS_URL_BACKUP]]) {
+    if (!url) continue;
+    try {
+      await tamsAt(cfg, url, 'GET', `/api/erp/bridge/poll?${q}`);
+      line(true, label, url);
+    } catch (e) {
+      line(false, label, e.message);
+    }
   }
 
   console.log(ok ? '\nEverything is ready.\n' : '\nFix the FAIL lines above, then run this check again.\n');
